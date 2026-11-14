@@ -1,1 +1,2 @@
 include mace/py.typed
+recursive-include mace/modules/nonsoc_cuda/csrc *.cu *.cpp *.h

@@ -225,6 +225,9 @@ class NonSOCContraction(torch.nn.Module):
             )
         self.chunk_size = chunk_size
         self.center_spin_coupling = bool(center_spin_coupling)
+        # Opt-in fused CUDA kernel for the nu=3 term (evaluation only); see
+        # mace.modules.nonsoc_cuda.set_nonsoc_cuda_kernel and cuda_kernel_applies.
+        self.use_cuda_kernel = False
 
         # In the non-SOC A-tensor path, einsum index 'a' is the channel multiplicity
         # (mul axis after reshape), not total irreps count.
@@ -484,7 +487,11 @@ class NonSOCContraction(torch.nn.Module):
             )
 
     def forward_reference(
-        self, x: torch.Tensor, y: torch.Tensor, m_center: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        m_center: Optional[torch.Tensor] = None,
+        max_nu: Optional[int] = None,
     ):
         # x is the non-SOC A-tensor of shape (node b, channel a, spatial-ell i, magmom-ell l).
         # y is node_attrs one-hot (B, e).
@@ -528,7 +535,7 @@ class NonSOCContraction(torch.nn.Module):
             centre_cols = torch.cat([ones, m_center], dim=1)
 
         out = None
-        for nu in range(1, self.correlation + 1):
+        for nu in range(1, (max_nu or self.correlation) + 1):
             if nu not in equations:
                 raise ValueError(f"Unsupported correlation order: {nu}")
             u_magmom = buffers[f"U_magmom_merged_{nu}"]
@@ -597,6 +604,39 @@ class NonSOCContraction(torch.nn.Module):
             out = term if out is None else (out + term)
         return out.view(out.shape[0], -1)
 
+    def cuda_kernel_applies(
+        self, x: torch.Tensor, m_center: Optional[torch.Tensor] = None
+    ) -> bool:
+        """Whether forward() evaluates the nu=3 term with the CUDA kernel for this input.
+
+        Needs: correlation 3, a scalar (0e) output, the centre-spin channel in use, fp64
+        input on a GPU with at most 16 (l <= 3) spatial and spin components, and evaluation
+        mode. Training is excluded because the force loss differentiates the forces again
+        and the kernel has no second derivative. Otherwise the einsum path runs, unchanged."""
+        from mace.modules.nonsoc_cuda import kernel_options
+
+        return (
+            not self.training
+            and self.correlation == 3
+            and self.out_lmax == 0
+            and self._use_center_spin(m_center)
+            and kernel_options(x) is None
+        )
+
+    def _forward_cuda_kernel(
+        self, x: torch.Tensor, y: torch.Tensor, m_center: torch.Tensor
+    ):
+        # nu = 1, 2 are cheap and stay on the einsum; nu = 3 runs in the kernel. Same sum
+        # as forward_reference, with the centre columns [1, m_center] and the element of
+        # each node taken exactly as there.
+        from mace.modules.nonsoc_cuda import nu3
+
+        lower = self.forward_reference(x, y, m_center, max_nu=2)
+        ones = torch.ones(m_center.shape[0], 1, dtype=m_center.dtype, device=m_center.device)
+        centre_cols = torch.cat([ones, m_center], dim=1)
+        species = torch.argmax(y, dim=-1)
+        return lower + nu3(self, x, centre_cols, species)
+
     def _use_center_spin(self, m_center: Optional[torch.Tensor]) -> bool:
         # getattr keeps models pickled before this channel existed loadable: they have
         # neither the flag nor the buffers, and fall back to the spin-scalar path.
@@ -619,6 +659,8 @@ class NonSOCContraction(torch.nn.Module):
         # motivated chunking, so it runs the whole batch in one call.
         if getattr(self, "cueq_contractions", None) is not None:
             return self._forward_cueq(x, y, m_center)
+        if getattr(self, "use_cuda_kernel", False) and self.cuda_kernel_applies(x, m_center):
+            return self._forward_cuda_kernel(x, y, m_center)
 
         chunk_size = getattr(self, "chunk_size", None)
         if chunk_size is None or x.shape[0] <= chunk_size:

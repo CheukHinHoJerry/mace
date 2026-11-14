@@ -984,6 +984,9 @@ class MagneticMACECalculator(Calculator):
         charges_key: str, Array field of atoms object where atomic charges are stored
         model_type: str, type of model to load
                     Options: [MACE, DipoleMACE, EnergyDipoleMACE]
+        enable_nonsoc_cuda_kernel: bool, evaluate the correlation-3 term of non-SOC magnetic
+                    contractions with the fused CUDA kernel (device="cuda", float64; built
+                    on first use, see mace.modules.nonsoc_cuda)
 
     Dipoles are returned in units of Debye
     """
@@ -1005,9 +1008,15 @@ class MagneticMACECalculator(Calculator):
         fullgraph=True,
         enable_cueq=False,
         enable_oeq=False,
+        enable_nonsoc_cuda_kernel=False,
         **kwargs,
     ):
         Calculator.__init__(self, **kwargs)
+        if enable_nonsoc_cuda_kernel and (enable_cueq or enable_oeq or compile_mode is not None):
+            raise ValueError(
+                "enable_nonsoc_cuda_kernel cannot be combined with enable_cueq, enable_oeq "
+                "or compile_mode"
+            )
         if enable_cueq:
             assert model_type == "MACE", "CuEq only supports MACE models"
             compile_mode = None
@@ -1227,6 +1236,17 @@ class MagneticMACECalculator(Calculator):
         for model in self.models:
             for param in model.parameters():
                 param.requires_grad = False
+        if enable_nonsoc_cuda_kernel:
+            # Evaluation only (see NonSOCContraction.cuda_kernel_applies); the kernel needs
+            # the model in eval mode, on the GPU and in float64.
+            from mace.modules.nonsoc_cuda import set_nonsoc_cuda_kernel
+
+            for model in self.models:
+                model.eval()
+                if set_nonsoc_cuda_kernel(model) == 0:
+                    logging.warning(
+                        "enable_nonsoc_cuda_kernel: the model has no non-SOC contraction"
+                    )
 
     def check_state(self, atoms, tol: float = 1e-15) -> list:
         """
