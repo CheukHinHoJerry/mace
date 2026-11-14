@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import torch
-from torch.autograd.function import once_differentiable
 
 __all__ = ["is_available", "load_extension", "set_nonsoc_cuda_kernel", "nu3", "build_tables"]
 
@@ -233,18 +232,35 @@ class _Nu3(torch.autograd.Function):
         return partial.sum(-1)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, grad_out):  # pylint: disable=arguments-differ
         x, W, centre, species = ctx.saved_tensors
-        want_w = ctx.needs_input_grad[1]
+        # The first derivative is itself an autograd Function whose own backward raises, so
+        # differentiating the forces (create_graph=True, e.g. a force loss) fails loudly
+        # instead of silently dropping this term's second derivative.
+        gx, gW, gc = _Nu3Backward.apply(x, W, centre, species, grad_out, ctx.tables,
+                                        ctx.needs_input_grad[0], ctx.needs_input_grad[1],
+                                        ctx.needs_input_grad[2])
+        return gx, gW, gc, None, None
+
+
+class _Nu3Backward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, W, centre, species, grad_out, tables, want_x, want_w, want_c):  # pylint: disable=arguments-differ
         dx, dc, dw = load_extension().nu3_backward(
-            x, W, species, centre, grad_out.contiguous(), ctx.tables, want_w, 0)
-        gx = dx.sum(2).view_as(x) if ctx.needs_input_grad[0] else None
-        gc = dc.sum((1, 2)) if ctx.needs_input_grad[2] else None
+            x, W, species, centre, grad_out.contiguous(), tables, want_w, 0)
+        gx = dx.sum(2).view_as(x) if want_x else None
+        gc = dc.sum((1, 2)) if want_c else None
         gW = None
         if want_w:  # dw[b, a, k, P] -> W[species, k, P, a]
             gW = torch.zeros_like(W).index_add_(0, species, dw.permute(0, 2, 3, 1).contiguous())
-        return gx, gW, gc, None, None
+        return gx, gW, gc
+
+    @staticmethod
+    def backward(ctx, *grads):  # pylint: disable=arguments-differ
+        raise RuntimeError(
+            "the non-SOC CUDA kernel has no second derivative (differentiating forces or "
+            "magnetic forces again, e.g. for a force loss); switch it off with "
+            "set_nonsoc_cuda_kernel(model, False) or use model.train()")
 
 
 def nu3(contraction, x: torch.Tensor, centre_cols: torch.Tensor, species: torch.Tensor) -> torch.Tensor:

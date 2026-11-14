@@ -152,7 +152,10 @@ def test_gradcheck():
     c = _contraction(2, 2, nf=2).cuda()
     c.use_cuda_kernel = True
     x, y, m_center = _inputs(c, 2, "cuda")
-    assert torch.autograd.gradcheck(lambda a, b: c(a, y, b), (x.requires_grad_(), m_center.requires_grad_()))
+    # nondet_tol: the backward sums with atomics in shared memory, so repeated backward
+    # passes differ in the last bits (summation order); the values themselves are checked.
+    assert torch.autograd.gradcheck(lambda a, b: c(a, y, b), (x.requires_grad_(), m_center.requires_grad_()),
+                                    nondet_tol=1e-12)
 
 
 @needs_cuda
@@ -164,8 +167,11 @@ def test_double_backward_is_refused():
     x, y, m_center = _inputs(c, 3, "cuda")
     x.requires_grad_(True)
     (gx,) = torch.autograd.grad(c(x, y, m_center).sum(), x, create_graph=True)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="no second derivative"):
         torch.autograd.grad(gx.sum(), x)
+    # without create_graph the first derivative works as usual
+    (gx,) = torch.autograd.grad(c(x, y, m_center).sum(), x)
+    assert torch.isfinite(gx).all()
 
 
 @needs_cuda
@@ -263,6 +269,9 @@ def test_calculator_option(scf):
         if scf:
             results[flag]["moments"] = atoms.calc.results["MACE_magmoms"]
         nonsoc_cuda.set_nonsoc_cuda_kernel(model, enabled=False, check=False)
+    # With the SCF, last-bit differences are carried through an L-BFGS that stops at a
+    # gradient of 1e-8, so the relaxed moments, and with them the forces, agree to ~1e-8.
+    tolerance = 1e-6 if scf else 1e-9
     for key, ref in results[False].items():
         new, ref = torch.as_tensor(results[True][key]), torch.as_tensor(ref)
-        assert _rel(new, ref) < 1e-9, f"{key}: {_rel(new, ref):.2e}"
+        assert _rel(new, ref) < tolerance, f"{key}: {_rel(new, ref):.2e}"
