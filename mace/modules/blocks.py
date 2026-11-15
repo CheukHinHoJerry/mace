@@ -2715,6 +2715,121 @@ class MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock(
         return pooled_A, None
 
 
+class ProductRadial(torch.nn.Module):
+    """Weights linear in the product basis R_n(r) M_k(|m|):
+        w_p = sum_{n,k} W[p, n, k] R_n M_k,
+    an explicit radial-magnitude product-basis parameterisation (inspired by magnetic
+    MTP's radial functions, not equivalent to them). No bias (a bias would have to sit inside
+    the envelope, which the caller applies to the result)."""
+
+    def __init__(self, n_radial: int, n_moment: int, n_out: int) -> None:
+        super().__init__()
+        self.n_radial, self.n_moment = n_radial, n_moment
+        self.weight = torch.nn.Parameter(
+            torch.randn(n_out, n_radial * n_moment) / np.sqrt(n_radial * n_moment)
+        )
+
+    def forward(self, radial_and_moment: torch.Tensor) -> torch.Tensor:
+        # the parent block passes the concatenation [R; M]
+        radial = radial_and_moment[:, : self.n_radial]
+        moment = radial_and_moment[:, self.n_radial :]
+        product = (radial.unsqueeze(-1) * moment.unsqueeze(-2)).flatten(start_dim=1)
+        return torch.nn.functional.linear(product, self.weight)
+
+
+class LowRankProductRadial(torch.nn.Module):
+    """Rank-Q factorisation of ProductRadial: w_p = sum_a C[p, a] (A R)_a (B M)_a."""
+
+    def __init__(self, n_radial: int, n_moment: int, n_out: int, rank: int) -> None:
+        super().__init__()
+        self.n_radial = n_radial
+        self.radial_proj = torch.nn.Parameter(torch.randn(rank, n_radial) / np.sqrt(n_radial))
+        self.moment_proj = torch.nn.Parameter(torch.randn(rank, n_moment) / np.sqrt(n_moment))
+        self.output_proj = torch.nn.Parameter(torch.randn(n_out, rank) / np.sqrt(rank))
+
+    def forward(self, radial_and_moment: torch.Tensor) -> torch.Tensor:
+        radial = radial_and_moment[:, : self.n_radial]
+        moment = radial_and_moment[:, self.n_radial :]
+        z = (radial @ self.radial_proj.T) * (moment @ self.moment_proj.T)
+        return z @ self.output_proj.T
+
+
+class EdgeIndependentWeights(torch.nn.Module):
+    """One learned weight vector, the same for every edge (the input only sets the count)."""
+
+    def __init__(self, n_out: int) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(n_out))
+
+    def forward(self, radial_and_moment: torch.Tensor) -> torch.Tensor:
+        return self.weight.unsqueeze(0).expand(radial_and_moment.shape[0], -1)
+
+
+def _scalar_basis_dims(block) -> Tuple[int, int]:
+    """Sizes of the spatial radial basis and the moment-magnitude basis (both scalars)."""
+    for irreps in (block.edge_feats_irreps, block.magmom_node_inv_feats_irreps):
+        if any(ir != o3.Irrep("0e") for _, ir in o3.Irreps(irreps)):
+            raise ValueError(f"product radial heads need scalar basis inputs, got {irreps}")
+    return o3.Irreps(block.edge_feats_irreps).dim, o3.Irreps(block.magmom_node_inv_feats_irreps).dim
+
+
+class MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock(
+    MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock
+):
+    """The envelope block with the radial weights linear in the product basis
+    R_n(r_ij) M_k(|m_j|) instead of an MLP of the concatenation [R; M]:
+
+        w^r_p = u(r_ij) sum_{n,k} W^r[p, n, k] R_n(r_ij) M_k(|m_j|)
+        w^m_q =         sum_{n,k} W^m[q, n, k] R_n(r_ij) M_k(|m_j|)
+
+    The envelope u multiplies only the r weights, as in the parent block, so the message
+    A = r_msg (x) m_msg carries it once. Everything after the weights is the parent's."""
+
+    def _setup(self) -> None:
+        super()._setup()
+        n_radial, n_moment = _scalar_basis_dims(self)
+        self.conv_tp_r_weights = ProductRadial(n_radial, n_moment, self.conv_tp_r.weight_numel)
+        self.conv_tp_m_weights = ProductRadial(n_radial, n_moment, self.conv_tp_m.weight_numel)
+
+
+
+class MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock(
+    MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock
+):
+    """One joint radial-magnitude coefficient: the r weights are linear in R_n M_k (times
+    u(r_ij)) and the m weights are one learned vector, the same for every edge (the spin
+    attributes already carry the moment's direction and size). Cheaper and less redundant
+    than two product heads, whose product is quadratic in R_n M_k. It is one joint TP
+    coefficient head, not the only magnitude dependence of the block: the solid harmonics
+    and the magnetic density normalisation still depend on |m|."""
+
+    def _setup(self) -> None:
+        super()._setup()
+        n_radial, n_moment = _scalar_basis_dims(self)
+        self.conv_tp_r_weights = ProductRadial(n_radial, n_moment, self.conv_tp_r.weight_numel)
+        self.conv_tp_m_weights = EdgeIndependentWeights(self.conv_tp_m.weight_numel)
+
+
+
+class MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock(
+    MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock
+):
+    """The product-basis block with each weight tensor factorised to a FIXED rank 32:
+    w_p = sum_a C[p, a] (A R)_a (B M)_a, u(r_ij) on the r weights. Another rank needs its
+    own subclass (the rank is read when the heads are built, not afterwards)."""
+
+    radial_rank: int = 32
+
+    def _setup(self) -> None:
+        super()._setup()
+        n_radial, n_moment = _scalar_basis_dims(self)
+        self.conv_tp_r_weights = LowRankProductRadial(
+            n_radial, n_moment, self.conv_tp_r.weight_numel, self.radial_rank)
+        self.conv_tp_m_weights = LowRankProductRadial(
+            n_radial, n_moment, self.conv_tp_m.weight_numel, self.radial_rank)
+
+
+
 @compile_mode("script")
 class ScaleShiftBlock(torch.nn.Module):
     def __init__(self, scale: float, shift: float):

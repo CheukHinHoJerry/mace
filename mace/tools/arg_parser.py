@@ -216,6 +216,9 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "MagneticRealAgnosticSpinOrbitCoupledDensityInteractionBlock",
             "MagneticRealAgnosticNonSpinOrbitCoupledDensityInteractionBlock",
             "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock",
+            "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock",
+            "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock",
+            "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock",
         ],
     )
     parser.add_argument(
@@ -233,6 +236,9 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "MagneticRealAgnosticSpinOrbitCoupledDensityInteractionBlock",
             "MagneticRealAgnosticNonSpinOrbitCoupledDensityInteractionBlock",
             "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock",
+            "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock",
+            "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock",
+            "MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock",
         ],
     )
     parser.add_argument(
