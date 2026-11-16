@@ -13,6 +13,15 @@
 //
 // C (and Cbar) live in shared memory padded to 17 doubles per lm row, so that reading row tid
 // (C[tid][g]) does not put all threads of a warp on one bank.
+//
+// v3: W arrives packed as [E,K,A,P], so the 204 weights of (k, a) are one contiguous row that is staged in
+// shared memory once per k (with the centre vector) instead of 956 strided global reads. In the backward,
+// dcentre and dW are destination-owned reductions over Q grouped by centre column / weight row (tables
+// c_ptr/c_q, p_ptr/p_q) instead of shared atomics, and dW is written straight to global memory. The f-path of
+// dx is reduced across 16 lanes with shuffles (16 atomics per f instead of 256).
+// v4: both spin-projection gathers read sliced-ELL tables (see nonsoc_tables.h), so the 32 threads of a warp
+// read 32 consecutive table entries per step (coalesced) instead of 32 scattered CSR rows. Row order and
+// within-row order are unchanged, so results are bitwise those of v3.
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <mutex>
@@ -57,6 +66,14 @@ __device__ __forceinline__ void build_C(const Tables& T, int k, const double* xs
   }
 }
 
+// H of sorted Q row r: sum_j val * C[caddr(t)], sliced-ELL (coalesced across the warp)
+__device__ __forceinline__ double sell_q_row(const Tables& T, int r, const double* C) {
+  const int s = r >> 5, base = T.sq_ptr[s] + (r & 31), w = (T.sq_ptr[s + 1] - T.sq_ptr[s]) >> 5;
+  double h = 0.0;
+  for (int j = 0; j < w; ++j) h += T.sq_val[base + 32 * j] * C[T.sq_c[base + 32 * j]];
+  return h;
+}
+
 __device__ __forceinline__ double block_sum(double v, double* red) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
@@ -77,6 +94,8 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_fwd_kernel(
   double* Bf = Af + NSS;         // 256
   double* C = Bf + NSS;          // CPAD
   double* red = C + CPAD;        // 8
+  double* Ws = red + 8;          // P   (weights of (k, a))
+  double* cs = Ws + P;           // NC  (centre of b)
   const int tid = threadIdx.x;
   const int k = blockIdx.x % K, ba = blockIdx.x / K, a = ba % A, b = ba / A;
   if (T.kf_ptr[k] == T.kf_ptr[k + 1]) {        // no spatial path for this k
@@ -84,20 +103,22 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_fwd_kernel(
     return;
   }
   xs[tid] = x[(size_t)ba * NSS + tid];
+  {
+    const double* Wka = W + (((size_t)species[b] * K + k) * A + a) * (size_t)P;
+    for (int p = tid; p < P; p += NT) Ws[p] = Wka[p];
+    for (int c = tid; c < NC; c += NT) cs[c] = centre[(size_t)b * NC + c];
+  }
   __syncthreads();
   double creg[16];
   build_C(T, k, xs, Af, Bf, creg);
 #pragma unroll
   for (int q = 0; q < 16; ++q) C[caddr(tid + NT * q)] = creg[q];
   __syncthreads();
-  const int64_t s = species[b];
-  const double* Wk = W + ((size_t)s * K + k) * (size_t)P * A;
-  const double* cb = centre + (size_t)b * NC;
   double acc = 0.0;
-  for (int qi = tid; qi < Q; qi += NT) {
-    double h = 0.0;
-    for (int p = T.q_ptr[qi]; p < T.q_ptr[qi + 1]; ++p) h += T.q_val[p] * C[caddr(T.q_t[p])];
-    acc += h * Wk[(size_t)T.w_index[qi] * A + a] * cb[T.c_index[qi]];
+  for (int r = tid; r < Q; r += NT) {
+    const double h = sell_q_row(T, r, C);
+    const int qi = T.sq_perm[r];
+    acc += h * Ws[T.w_index[qi]] * cs[T.c_index[qi]];
   }
   const double tot = block_sum(acc, red);
   if (tid == 0) partial[(size_t)ba * K + k] = tot;
@@ -120,18 +141,21 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
   double* Ab = Bb + NSS;         // 256  (Abar)
   double* dxs = Ab + NSS;        // 256
   double* C = dxs + NSS;         // CPAD (C, then Cbar)
-  double* Hs = C + CPAD;         // Q    (Hbar)
+  double* Hs = C + CPAD;         // Q    (H, then Hbar)
   double* dcs = Hs + Q;          // NC
-  double* dws = dcs + NC;        // P
+  double* Ws = dcs + NC;         // P    (weights of (k, a))
+  double* cs = Ws + P;           // NC   (centre of b)
   const int tid = threadIdx.x;
   const int kg = blockIdx.x % KG, ba = blockIdx.x / KG, a = ba % A, b = ba / A;
   const bool want_w = dw_partial != nullptr;
   xs[tid] = x[(size_t)ba * NSS + tid];
   dxs[tid] = 0.0;
-  for (int c = tid; c < NC; c += NT) dcs[c] = 0.0;
+  for (int c = tid; c < NC; c += NT) {
+    dcs[c] = 0.0;
+    cs[c] = centre[(size_t)b * NC + c];
+  }
   const double hb = grad_out[ba];
   const int64_t s = species[b];
-  const double* cb = centre + (size_t)b * NC;
   __syncthreads();
   for (int k = kg; k < K; k += KG) {
     double* dwk = want_w ? dw_partial + ((size_t)ba * K + k) * P : nullptr;
@@ -140,32 +164,52 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
         for (int p = tid; p < P; p += NT) dwk[p] = 0.0;
       continue;
     }
-    if (want_w)
-      for (int p = tid; p < P; p += NT) dws[p] = 0.0;
+    {
+      const double* Wka = W + (((size_t)s * K + k) * A + a) * (size_t)P;
+      for (int p = tid; p < P; p += NT) Ws[p] = Wka[p];
+    }
     double creg[16];
-    build_C(T, k, xs, Af, Bf, creg);           // ends with __syncthreads (also orders the dws zeroing)
+    build_C(T, k, xs, Af, Bf, creg);           // its barriers also order the Ws stores
 #pragma unroll
     for (int q = 0; q < 16; ++q) C[caddr(tid + NT * q)] = creg[q];
     __syncthreads();
-    const double* Wk = W + ((size_t)s * K + k) * (size_t)P * A;
-    for (int qi = tid; qi < Q; qi += NT) {
-      double h = 0.0;
-      for (int p = T.q_ptr[qi]; p < T.q_ptr[qi + 1]; ++p) h += T.q_val[p] * C[caddr(T.q_t[p])];
-      const int P_ = T.w_index[qi], c_ = T.c_index[qi];
-      const double w = Wk[(size_t)P_ * A + a], v = cb[c_];
-      atomicAdd(&dcs[c_], hb * w * h);
-      if (want_w) atomicAdd(&dws[P_], hb * v * h);
-      Hs[qi] = hb * w * v;                     // Hbar
+    for (int r = tid; r < Q; r += NT) Hs[T.sq_perm[r]] = sell_q_row(T, r, C);
+    __syncthreads();
+    // dcentre[c] += hb sum_{Q: c(Q)=c} W[P(Q)] H[Q]: 16 lanes own one column (uniform trip count for shuffles)
+    for (int c0 = 0; c0 < T.ncq; c0 += NT / 16) {
+      const int c = c0 + (tid >> 4), lane = tid & 15;
+      double sc = 0.0;
+      if (c < T.ncq)
+        for (int e = T.c_ptr[c] + lane; e < T.c_ptr[c + 1]; e += 16) {
+          const int qi = T.c_q[e];
+          sc += Ws[T.w_index[qi]] * Hs[qi];
+        }
+      for (int o = 8; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffff, sc, o);
+      if (lane == 0 && c < T.ncq) dcs[c] += hb * sc;
     }
+    // dW[p] = hb sum_{Q: P(Q)=p} centre[c(Q)] H[Q], one owner per row, written straight to global memory
+    if (want_w)
+      for (int p = tid; p < P; p += NT) {
+        double sw = 0.0;
+        if (p < T.pq)
+          for (int e = T.p_ptr[p]; e < T.p_ptr[p + 1]; ++e) {
+            const int qi = T.p_q[e];
+            sw += cs[T.c_index[qi]] * Hs[qi];
+          }
+        dwk[p] = hb * sw;
+      }
+    __syncthreads();
+    for (int qi = tid; qi < Q; qi += NT) Hs[qi] = hb * Ws[T.w_index[qi]] * cs[T.c_index[qi]];   // Hbar
     __syncthreads();
     // Cbar[t] = sum_Q Um[t,Q] Hbar[Q], gathered per triple (no atomics). Every read of C finished
-    // at the barrier above, so C can be overwritten directly.
-#pragma unroll
+    // at the barrier above, so C can be overwritten directly. Not unrolled: the row widths vary (v4 spilled).
+#pragma unroll 1
     for (int q = 0; q < 16; ++q) {
-      const int t = tid + NT * q;
+      const int r = tid + NT * q;              // sorted triple row
       double s2 = 0.0;
-      for (int p = T.t_ptr[t]; p < T.t_ptr[t + 1]; ++p) s2 += T.t_val[p] * Hs[T.t_q[p]];
-      C[caddr(t)] = s2;
+      const int base = T.st_ptr[r >> 5] + (r & 31), w = (T.st_ptr[(r >> 5) + 1] - T.st_ptr[r >> 5]) >> 5;
+      for (int j = 0; j < w; ++j) s2 += T.st_val[base + 32 * j] * Hs[T.st_q[base + 32 * j]];
+      C[caddr(T.st_perm[r])] = s2;
     }
     __syncthreads();
     for (int fi = T.kf_ptr[k]; fi < T.kf_ptr[k + 1]; ++fi) {
@@ -188,14 +232,15 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
         Bb[tid] = sbb;
       }
       __syncthreads();
-      {                                        // dx[f,g] += sum_lm Cbar[lm,g] B_f[lm]
-        const int g = tid % NS, part = tid / NS;
+      {                                        // dx[f,g] += sum_lm Cbar[lm,g] B_f[lm]; 16 lanes per g
+        const int g = tid >> 4, part = tid & 15;
         double sd = 0.0;
         for (int r = 0; r < NS; ++r) {
-          const int lm = part * NS + r;
+          const int lm = r * NS + part;
           sd += C[lm * 17 + g] * Bf[lm];
         }
-        atomicAdd(&dxs[f * NS + g], sd);
+        for (int o = 8; o > 0; o >>= 1) sd += __shfl_xor_sync(0xffffffff, sd, o);
+        if (part == 0) atomicAdd(&dxs[f * NS + g], sd);   // other dx paths run concurrently
       }
       if (tid < nj * NS) {                     // Abar[jj,l] = sum_m Bbar[l,m] x[j,m]; dx[j,m] += sum_l Bbar[l,m] A_f[jj,l]
         const int jj = tid / NS, r = tid % NS, j = T.kfj_j[j0 + jj];
@@ -213,9 +258,7 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
       }
       __syncthreads();
     }
-    if (want_w)
-      for (int p = tid; p < P; p += NT) dwk[p] = dws[p];
-    __syncthreads();                           // dws/C/Hs are reused by the next k
+    __syncthreads();                           // Ws/C/Hs are reused by the next k
   }
   __syncthreads();
   const size_t pg = (size_t)ba * KG + kg;
@@ -242,7 +285,10 @@ static cudaError_t ensure_smem(Kernel kernel, size_t smem, size_t* cache) {
 extern "C" cudaError_t nonsoc_nu3_fwd_launch(Tables T, const double* x, const double* W, const int64_t* species,
                                              const double* centre, int B, int A, int K, int P, int NC, int Q,
                                              double* partial, cudaStream_t stream) {
-  const size_t smem = (3 * NSS + CPAD + 8) * sizeof(double);   // 41 KB: below the 48 KB default
+  static size_t cache[64] = {0};
+  const size_t smem = (3 * NSS + CPAD + 8 + P + NC) * sizeof(double);   // ~43 KB for P = 204
+  cudaError_t e = ensure_smem(nonsoc_nu3_fwd_kernel, smem, cache);
+  if (e != cudaSuccess) return e;
   const long grid = (long)B * A * K;
   if (grid > 0)
     nonsoc_nu3_fwd_kernel<<<(unsigned)grid, NT, smem, stream>>>(T, x, W, species, centre, A, K, P, NC, Q, partial);
@@ -254,7 +300,7 @@ extern "C" cudaError_t nonsoc_nu3_bwd_launch(Tables T, const double* x, const do
                                              int KG, int P, int NC, int Q, double* dx_partial, double* dc_partial,
                                              double* dw_partial, cudaStream_t stream) {
   static size_t cache[64] = {0};
-  const size_t smem = (6 * NSS + CPAD + Q + NC + P) * sizeof(double);
+  const size_t smem = (6 * NSS + CPAD + Q + NC + P + NC) * sizeof(double);
   cudaError_t e = ensure_smem(nonsoc_nu3_bwd_kernel, smem, cache);
   if (e != cudaSuccess) return e;
   const long grid = (long)B * A * KG;
