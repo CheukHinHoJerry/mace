@@ -31,6 +31,7 @@
 #define NSS 256        // NS*NS
 #define NT3 4096       // NS^3 spin triples
 #define CPAD 4352      // NSS rows of 17
+#define BBS 17         // row stride of Bbar in shared memory (16 would put a column read on one bank pair)
 
 __device__ __forceinline__ int caddr(int t) { return t + (t >> 4); }   // (lm*16 + g) -> lm*17 + g
 
@@ -128,6 +129,7 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_fwd_kernel(
 // CTA = (b, a, kg); it handles k = kg, kg + KG, ... < K. Writes, without global atomics,
 //   dx_partial[b,a,kg,256], dc_partial[b,a,kg,NC], and dw_partial[b,a,k,P] for every k (zeros for
 //   inactive k) when dw_partial != nullptr.
+template <bool WANT_W>
 __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
     Tables T, const double* __restrict__ x, const double* __restrict__ W,
     const int64_t* __restrict__ species, const double* __restrict__ centre,
@@ -137,8 +139,8 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
   double* xs = sm;               // 256
   double* Af = xs + NSS;         // 256
   double* Bf = Af + NSS;         // 256
-  double* Bb = Bf + NSS;         // 256  (Bbar)
-  double* Ab = Bb + NSS;         // 256  (Abar)
+  double* Bb = Bf + NSS;         // 16 x 17 (Bbar, padded rows)
+  double* Ab = Bb + NS * BBS;    // 256  (Abar)
   double* dxs = Ab + NSS;        // 256
   double* C = dxs + NSS;         // CPAD (C, then Cbar)
   double* Hs = C + CPAD;         // Q    (H, then Hbar)
@@ -147,7 +149,7 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
   double* cs = Ws + P;           // NC   (centre of b)
   const int tid = threadIdx.x;
   const int kg = blockIdx.x % KG, ba = blockIdx.x / KG, a = ba % A, b = ba / A;
-  const bool want_w = dw_partial != nullptr;
+  constexpr bool want_w = WANT_W;
   xs[tid] = x[(size_t)ba * NSS + tid];
   dxs[tid] = 0.0;
   for (int c = tid; c < NC; c += NT) {
@@ -229,7 +231,7 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
         Bf[tid] = sb;
         double sbb = 0.0;
         for (int g = 0; g < NS; ++g) sbb += C[tid * 17 + g] * xs[f * NS + g];
-        Bb[tid] = sbb;
+        Bb[l * BBS + m] = sbb;
       }
       __syncthreads();
       {                                        // dx[f,g] += sum_lm Cbar[lm,g] B_f[lm]; 16 lanes per g
@@ -245,8 +247,8 @@ __global__ void __launch_bounds__(NT) nonsoc_nu3_bwd_kernel(
       if (tid < nj * NS) {                     // Abar[jj,l] = sum_m Bbar[l,m] x[j,m]; dx[j,m] += sum_l Bbar[l,m] A_f[jj,l]
         const int jj = tid / NS, r = tid % NS, j = T.kfj_j[j0 + jj];
         double sab = 0.0, sdx = 0.0;
-        for (int mm = 0; mm < NS; ++mm) sab += Bb[r * NS + mm] * xs[j * NS + mm];        // r plays l
-        for (int ll = 0; ll < NS; ++ll) sdx += Bb[ll * NS + r] * Af[jj * NS + ll];      // r plays m
+        for (int mm = 0; mm < NS; ++mm) sab += Bb[r * BBS + mm] * xs[j * NS + mm];       // r plays l
+        for (int ll = 0; ll < NS; ++ll) sdx += Bb[ll * BBS + r] * Af[jj * NS + ll];     // r plays m
         Ab[jj * NS + r] = sab;
         atomicAdd(&dxs[j * NS + r], sdx);
       }
@@ -299,13 +301,20 @@ extern "C" cudaError_t nonsoc_nu3_bwd_launch(Tables T, const double* x, const do
                                              const double* centre, const double* grad_out, int B, int A, int K,
                                              int KG, int P, int NC, int Q, double* dx_partial, double* dc_partial,
                                              double* dw_partial, cudaStream_t stream) {
-  static size_t cache[64] = {0};
-  const size_t smem = (6 * NSS + CPAD + Q + NC + P + NC) * sizeof(double);
-  cudaError_t e = ensure_smem(nonsoc_nu3_bwd_kernel, smem, cache);
+  static size_t cache_w[64] = {0}, cache_nw[64] = {0};
+  const size_t smem = (5 * NSS + NS * BBS + CPAD + Q + NC + P + NC) * sizeof(double);
+  const bool want_w = dw_partial != nullptr;
+  cudaError_t e = want_w ? ensure_smem(nonsoc_nu3_bwd_kernel<true>, smem, cache_w)
+                         : ensure_smem(nonsoc_nu3_bwd_kernel<false>, smem, cache_nw);
   if (e != cudaSuccess) return e;
   const long grid = (long)B * A * KG;
-  if (grid > 0)
-    nonsoc_nu3_bwd_kernel<<<(unsigned)grid, NT, smem, stream>>>(T, x, W, species, centre, grad_out, A, K, KG, P,
-                                                                NC, Q, dx_partial, dc_partial, dw_partial);
+  if (grid > 0) {
+    if (want_w)
+      nonsoc_nu3_bwd_kernel<true><<<(unsigned)grid, NT, smem, stream>>>(T, x, W, species, centre, grad_out, A, K, KG,
+                                                                        P, NC, Q, dx_partial, dc_partial, dw_partial);
+    else
+      nonsoc_nu3_bwd_kernel<false><<<(unsigned)grid, NT, smem, stream>>>(T, x, W, species, centre, grad_out, A, K, KG,
+                                                                         P, NC, Q, dx_partial, dc_partial, nullptr);
+  }
   return cudaGetLastError();
 }
