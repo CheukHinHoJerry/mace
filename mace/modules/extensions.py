@@ -2713,6 +2713,10 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
         if not first_is_magnetic:
             kwargs["interaction_cls_first"] = inter_cls
         super().__init__(**kwargs)
+        if hasattr(self, "joint_embedding"):
+            raise NotImplementedError(
+                "embedding_specs is not supported by MagneticNonSOCScaleShiftMACE"
+            )
 
         n = len(self.interactions)
         if isinstance(correlation, int):
@@ -2751,11 +2755,12 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
                         f"{type(inter).__name__} does not accept `cutoff`; it cannot be "
                         "combined with an envelope interaction block."
                     )
-            self.radial_embedding.apply_cutoff = False
+            self.apply_cutoff = False
         else:
             # Blocks without `cutoff` expect the envelope inside edge_feats; the develop
             # parent switches it off for the magnetic models (#1806), so switch it back.
-            self.radial_embedding.apply_cutoff = True
+            self.apply_cutoff = True
+        self.radial_embedding.apply_cutoff = self.apply_cutoff
 
         # Per-layer hidden irreps (single value -> uniform list; backward compatible).
         # NB: o3.Irreps subclasses tuple, so check it before list/tuple.
@@ -2992,6 +2997,7 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
             displacement=displacement,
             vectors=vectors,
             cell=data["cell"],
+            pbc=data["pbc"] if "pbc" in data else None,
             magmoms=data["magmom"],
             training=training,
             compute_force=compute_force,
@@ -3001,6 +3007,18 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
             compute_edge_forces=compute_edge_forces or compute_atomic_stresses,
             compute_magforces=compute_magforces,
         )
+        atomic_virials: Optional[torch.Tensor] = None
+        atomic_stresses: Optional[torch.Tensor] = None
+        if compute_atomic_stresses and edge_forces is not None:
+            atomic_virials, atomic_stresses = get_atomic_virials_stresses(
+                edge_forces=edge_forces,
+                edge_index=data["edge_index"],
+                vectors=vectors,
+                num_atoms=data["positions"].shape[0],
+                batch=data["batch"],
+                cell=data["cell"],
+                pbc=data["pbc"] if "pbc" in data else None,
+            )
         return {
             "energy": total_energy,
             "node_energy": node_energy,
@@ -3010,6 +3028,8 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
             "edge_forces": edge_forces,
             "virials": virials,
             "stress": stress,
+            "atomic_virials": atomic_virials,
+            "atomic_stresses": atomic_stresses,
             "hessian": hessian,
             "displacement": displacement,
             "node_feats": node_feats_out,
