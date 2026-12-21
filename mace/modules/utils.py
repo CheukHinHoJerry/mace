@@ -30,6 +30,24 @@ def safe_double(t: torch.Tensor) -> torch.Tensor:
     return t.double()
 
 
+def select_and_scatter_node_energy(
+    raw_node_energy: torch.Tensor,
+    num_atoms_arange: torch.Tensor,
+    node_heads: torch.Tensor,
+    batch: torch.Tensor,
+    num_graphs: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Select per-head node energies and scatter-sum them per graph."""
+    node_energy = raw_node_energy[num_atoms_arange, node_heads]
+    graph_energy = scatter_sum(
+        src=node_energy,
+        index=batch,
+        dim=0,
+        dim_size=num_graphs,
+    )
+    return node_energy, graph_energy
+
+
 def compute_forces(
     energy: torch.Tensor, positions: torch.Tensor, training: bool = True
 ) -> torch.Tensor:
@@ -49,6 +67,43 @@ def compute_forces(
     return -1 * gradient
 
 
+def cell_volume_and_mask(
+    cell: torch.Tensor,  # [n_graphs, 3, 3] or [n_graphs * 3, 3]
+    pbc: Optional[torch.Tensor] = None,  # [n_graphs, 3]
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-graph cell volume, plus a mask of the graphs it is a volume for.
+
+    A graph with no periodic direction has nothing to normalize a virial by:
+    the cell it carries is the padding box `get_neighborhood` builds around the
+    atoms, so `virials / det(cell)` is a number set by that padding rather than
+    a stress. The mask marks those graphs (and any with a degenerate cell) so
+    the caller can zero them and keep the stress of the periodic graphs in a
+    batch that mixes molecules with crystals. `pbc` may be None (LAMMPS,
+    hand-built inputs), in which case only a degenerate cell is masked.
+
+    The returned volume is 1 where the mask is False, so the caller's division
+    stays finite: masking a nan after the fact still routes a nan back through
+    the division on the backward pass.
+    """
+    cell = cell.view(-1, 3, 3)
+    volume = torch.linalg.det(cell).abs()
+    periodic = volume > 0.0
+    if pbc is not None:
+        periodic = torch.logical_and(periodic, pbc.view(-1, 3).any(dim=-1))
+    return torch.where(periodic, volume, torch.ones_like(volume)), periodic
+
+
+def stress_from_virials(
+    virials: torch.Tensor,  # [n_graphs, 3, 3]
+    cell: torch.Tensor,
+    pbc: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    volume, periodic = cell_volume_and_mask(cell, pbc)
+    stress = virials / volume.view(-1, 1, 1)
+    stress = torch.where(periodic.view(-1, 1, 1), stress, torch.zeros_like(stress))
+    return torch.where(torch.abs(stress) < 1e10, stress, torch.zeros_like(stress))
+
+
 def compute_forces_virials(
     energy: torch.Tensor,
     positions: torch.Tensor,
@@ -56,6 +111,7 @@ def compute_forces_virials(
     cell: torch.Tensor,
     training: bool = True,
     compute_stress: bool = False,
+    pbc: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     grad_outputs: List[Optional[torch.Tensor]] = [torch.ones_like(energy)]
     forces, virials = torch.autograd.grad(
@@ -68,10 +124,7 @@ def compute_forces_virials(
     )
     stress = torch.zeros_like(displacement)
     if compute_stress and virials is not None:
-        cell = cell.view(-1, 3, 3)
-        volume = torch.linalg.det(cell).abs().unsqueeze(-1)
-        stress = virials / volume.view(-1, 1, 1)
-        stress = torch.where(torch.abs(stress) < 1e10, stress, torch.zeros_like(stress))
+        stress = stress_from_virials(virials, cell, pbc)
     if forces is None:
         forces = torch.zeros_like(positions)
     if virials is None:
@@ -112,11 +165,18 @@ def get_symmetric_displacement(
     )
     cell = cell.view(-1, 3, 3)
     cell = cell + torch.matmul(cell, symmetric_displacement)
-    shifts = torch.einsum(
-        "be,bec->bc",
-        unit_shifts,
-        cell[batch[sender]],
-    )
+    if num_graphs == 1:
+        shifts = torch.einsum(
+            "be,ec->bc",
+            unit_shifts,
+            cell[0],
+        )
+    else:
+        shifts = torch.einsum(
+            "be,bec->bc",
+            unit_shifts,
+            cell[batch[sender]],
+        )
     return positions, shifts, displacement
 
 
@@ -183,6 +243,7 @@ def compute_forces_virials_magforces(
     magmoms: torch.Tensor,
     training: bool = True,
     compute_stress: bool = False,
+    pbc: Optional[torch.Tensor] = None,
 ) -> Tuple[
     torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -218,10 +279,7 @@ def compute_forces_virials_magforces(
     # Compute stress if requested
     stress = torch.zeros_like(displacement)
     if compute_stress:
-        cell = cell.view(-1, 3, 3)
-        volume = torch.linalg.det(cell).abs().unsqueeze(-1)
-        stress = virials / volume.view(-1, 1, 1)
-        stress = torch.where(torch.abs(stress) < 1e10, stress, torch.zeros_like(stress))
+        stress = stress_from_virials(virials, cell, pbc)
 
     return -forces, -virials, stress, -mag_forces
 
@@ -281,6 +339,7 @@ def get_outputs(
     compute_hessian: bool = False,
     compute_edge_forces: bool = False,
     compute_magforces: bool = False,
+    pbc: Optional[torch.Tensor] = None,
 ) -> Tuple[
     Optional[torch.Tensor],
     Optional[torch.Tensor],
@@ -303,6 +362,7 @@ def get_outputs(
             magmoms=magmoms,
             training=(training or compute_hessian or compute_edge_forces),
             compute_stress=True,
+            pbc=pbc,
         )
     elif (compute_virials or compute_stress) and displacement is not None:
         forces, virials, stress = compute_forces_virials(
@@ -312,6 +372,7 @@ def get_outputs(
             cell=cell,
             compute_stress=compute_stress,
             training=(training or compute_hessian or compute_edge_forces),
+            pbc=pbc,
         )
         mag_forces = None
     elif compute_force and compute_magforces:
@@ -362,6 +423,7 @@ def get_atomic_virials_stresses(
     num_atoms: int,
     batch: torch.Tensor,
     cell: torch.Tensor,  # [n_graphs, 3, 3]
+    pbc: Optional[torch.Tensor] = None,  # [n_graphs, 3]
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     Compute atomic virials and optionally atomic stresses from edge forces and vectors.
@@ -380,11 +442,13 @@ def get_atomic_virials_stresses(
     )
     atom_virial = (atom_virial_sender + atom_virial_receiver) / 2
     atom_virial = (atom_virial + atom_virial.transpose(-1, -2)) / 2
-    atom_stress = None
-    cell = cell.view(-1, 3, 3)
-    volume = torch.linalg.det(cell).abs().unsqueeze(-1)
-    atom_volume = volume[batch].view(-1, 1, 1)
-    atom_stress = atom_virial / atom_volume
+    # Masked exactly like the total stress, so an aperiodic graph's atomic
+    # stresses stay zero rather than reporting its padding box.
+    volume, periodic = cell_volume_and_mask(cell, pbc)
+    atom_stress = atom_virial / volume[batch].view(-1, 1, 1)
+    atom_stress = torch.where(
+        periodic[batch].view(-1, 1, 1), atom_stress, torch.zeros_like(atom_stress)
+    )
     atom_stress = torch.where(
         torch.abs(atom_stress) < 1e10, atom_stress, torch.zeros_like(atom_stress)
     )
@@ -667,11 +731,12 @@ def compute_dielectric_gradients(
     dielectric: torch.Tensor,
     positions: torch.Tensor,
 ) -> Tuple[torch.tensor, torch.tensor]:
-    dielectric_flatten = dielectric.view(-1)
+    # Each atom is in one graph, so summing over graphs keeps its derivatives
+    dielectric_summed = dielectric.sum(dim=0)
 
     def get_vjp(v):
         return torch.autograd.grad(
-            dielectric_flatten,
+            dielectric_summed,
             positions,
             v,
             retain_graph=True,
@@ -683,9 +748,9 @@ def compute_dielectric_gradients(
         I_N = torch.eye(dielectric.shape[-1]).to(dielectric.device)
         gradient = torch.vmap(get_vjp, in_dims=0, out_dims=0)(I_N)[0]
     except RuntimeError:
-        gradient = compute_dielectric_gradients_loop(dielectric, positions).detach()
-    if gradient is None:
-        return torch.zeros((positions.shape[0], dielectric.shape[-1], 3))
+        gradient = compute_dielectric_gradients_loop(
+            dielectric_summed, positions
+        ).detach()
     return gradient
 
 
@@ -694,8 +759,7 @@ def compute_dielectric_gradients_loop(
     positions: torch.Tensor,
 ) -> torch.Tensor:
     gradients = []
-    for i in range(dielectric.shape[-1]):
-        grad_elem = dielectric[:, i]
+    for grad_elem in dielectric:
         hess_row = torch.autograd.grad(
             grad_elem,
             positions,
@@ -706,6 +770,49 @@ def compute_dielectric_gradients_loop(
         gradients.append(hess_row)
     gradients = torch.stack(gradients)
     return gradients
+
+
+POLARIZABILITY_METHODS = ("dipole", "energy")
+
+
+@torch.jit.unused
+def compute_polarizability(
+    energy: torch.Tensor,
+    dipole: torch.Tensor,
+    external_field: torch.Tensor,
+    method: str = "dipole",
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Polarizability alpha_ij = d mu_i / d F_j per graph, shape [n_graphs, 3, 3],
+    from one autograd pass over the dipole (method="dipole") or two over the
+    energy (method="energy", which also returns mu = dE/dF as the second value).
+    """
+    if method not in POLARIZABILITY_METHODS:
+        raise ValueError(
+            f"polarizability method must be one of {POLARIZABILITY_METHODS}, "
+            f"got {method!r}"
+        )
+    dipole_from_energy: Optional[torch.Tensor] = None
+    if method == "energy":
+        dipole_from_energy = torch.autograd.grad(
+            energy.sum(),
+            external_field,
+            create_graph=True,
+            retain_graph=True,
+        )[0]
+        dipole = dipole_from_energy
+    d_dipole_d_external_field = torch.stack(
+        [
+            torch.autograd.grad(dipole[:, i].sum(), external_field, retain_graph=True)[
+                0
+            ]
+            for i in range(3)
+        ],
+        dim=1,
+    )  # [n_graphs, 3, 3], [g, i, j] = d dipole_i / d external_field_j
+    # PolarMACE adds ``+ external_field . dipole`` to the energy, so its
+    # external_field is minus the physical field F, and alpha = d mu / d F flips sign.
+    polarizability = -d_dipole_d_external_field
+    return polarizability, dipole_from_energy
 
 
 class InteractionKwargs(NamedTuple):
@@ -722,6 +829,7 @@ class GraphContext(NamedTuple):
     vectors: torch.Tensor
     lengths: torch.Tensor
     cell: torch.Tensor
+    pbc: Optional[torch.Tensor]
     node_heads: torch.Tensor
     interaction_kwargs: InteractionKwargs
 
@@ -742,6 +850,7 @@ def prepare_graph(
         else torch.zeros_like(data["batch"])
     )
 
+    pbc: Optional[torch.Tensor] = None
     if lammps_mliap:
         n_real, n_ghost = data["natoms"][0], data["natoms"][1]
         num_graphs = 2
@@ -765,6 +874,7 @@ def prepare_graph(
             data["positions"].requires_grad_(True)
         positions = data["positions"]
         cell = data["cell"]
+        pbc = data["pbc"] if "pbc" in data else None
         num_atoms_arange = torch.arange(positions.shape[0], device=positions.device)
         num_graphs = int(data["ptr"].numel() - 1)
         displacement = torch.zeros(
@@ -797,6 +907,7 @@ def prepare_graph(
         vectors=vectors,
         lengths=lengths,
         cell=cell,
+        pbc=pbc,
         node_heads=node_heads,
         interaction_kwargs=ikw,
     )
