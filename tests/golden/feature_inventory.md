@@ -139,6 +139,7 @@ instead of a hand-written runtime raise.
 | `choice.AtomicDielectricMACE` | `--model AtomicDielectricMACE` | `mace/tools/arg_parser.py:145` | MERGE — idem, dipole + polarizability observables | `tests/golden/test_mdp_foundation.py::test_mdp_foundation_reproduces_its_reference` |
 | `choice.EnergyDipolesMACE` | `--model EnergyDipolesMACE` | `mace/tools/arg_parser.py:146` | MERGE — idem, energy + dipole observables | `tests/unit/test_models.py::test_energy_dipole_mace` |
 | `choice.MagneticScaleShiftMACE` | `--model MagneticScaleShiftMACE` | `mace/tools/arg_parser.py:147` | MERGE — idem; the only magnetic entry in the choices | `tests/extensions/magnetic` + `tests/golden/test_tiny_magnetic.py::test_anchor_reproduces_its_reference` |
+| `choice.MagneticNonSOCScaleShiftMACE` | `--model MagneticNonSOCScaleShiftMACE` | `mace/modules/extensions.py:2673` | KEEP — the non-spin-orbit-coupled magnetic model | `tests/extensions/magnetic/test_nonsoc_equivariance.py` + `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` |
 
 ## 3. `mace_run_train` flags — 184 dests
 
@@ -421,6 +422,16 @@ Group default: KEEP as the `magnetic`-extra config. Grouped like §3.3, but the 
 | `train.train_one_body_contribution` | `--train_one_body_contribution` | `mace/tools/arg_parser.py:1190` | KEEP — whether the one-body coefficients are optimized | `tests/golden/test_tiny_magnetic.py::test_not_training_it_requires_freezing_it_first` + `::test_training_the_one_body_term_gives_it_its_own_parameter_group` |
 | `train.data_aug_magmom` | `--data_aug_magmom` | `mace/tools/arg_parser.py:1197` | MERGE — a training-data transform (`Random3DRotation`), not a model flag | `tests/extensions/magnetic` (rotation equivariance) |
 | `train.data_aug_magmom_mode` | `--data_aug_magmom_mode` | `mace/tools/arg_parser.py:1203` | MERGE — selects which spin symmetry the transform draws from (`non-soc` the full O(3), `soc` the sign flip alone), so it travels with `data_aug_magmom` | `tests/extensions/magnetic/test_magmom_augmentation.py::test_non_soc_mode_samples_the_full_o3` |
+| `train.contraction_cls` | `--contraction_cls` | `mace/tools/arg_parser.py:246` | KEEP — contraction class of the magnetic layers (NonSOCSymmetricContraction for the non-SOC model) | `tests/extensions/magnetic/test_nonsoc_equivariance.py` + `tests/extensions/magnetic/test_nonsoc_center_spin.py` |
+| `train.contraction_cls_first` | `--contraction_cls_first` | `mace/tools/arg_parser.py:254` | KEEP — contraction of the non-magnetic first layer of the non-SOC model | `tests/extensions/magnetic/test_nonsoc_finetune.py` |
+| `train.magmom_sat_scale` | `--magmom_sat_scale` | `mace/tools/arg_parser.py:1262` | KEEP — smooth saturation of the moment magnitude (0 = raw moments) | `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` + `tests/extensions/magnetic/test_nonsoc_finetune.py` |
+| `train.magmom_attrs_by_sat` | `--magmom_attrs_by_sat` | `mace/tools/arg_parser.py:1274` | KEEP — optional m/m_sat spin features | `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` |
+| `train.nonsoc_chunk_size` | `--nonsoc_chunk_size` | `mace/tools/arg_parser.py:1282` | KEEP — memory-bounded receiver pooling of the non-SOC contraction (same result) | `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` + `tests/extensions/magnetic/test_nonsoc_chunking.py` |
+| `train.one_body_spectral_degree` | `--one_body_spectral_degree` | `mace/tools/arg_parser.py:1289` | KEEP — spectral smoothness of the one-body magmom basis | `tests/extensions/magnetic/test_nonsoc_finetune.py` |
+| `train.one_body_lr_factor` | `--one_body_lr_factor` | `mace/tools/arg_parser.py:1315` | KEEP — learning-rate factor of the one-body magmom parameters | `tests/extensions/magnetic/test_nonsoc_benchmark.py` |
+| `train.one_body_weight_decay` | `--one_body_weight_decay` | `mace/tools/arg_parser.py:1323` | KEEP — weight decay of the one-body magmom parameters | `tests/extensions/magnetic/test_nonsoc_benchmark.py` |
+| `train.one_body_curvature_weight` | `--one_body_curvature_weight` | `mace/tools/arg_parser.py:1298` | KEEP — curvature penalty on the one-body E(m) | ⚠️ gap (no test sets it; belongs in `tests/extensions/magnetic/test_nonsoc_finetune.py`) |
+| `train.pin_one_body_zero` | `--pin_one_body_zero` | `mace/tools/arg_parser.py:1306` | KEEP — fixes the one-body E(m) to zero at m = 0 | ⚠️ gap (no test sets it; belongs in `tests/extensions/magnetic/test_nonsoc_finetune.py`) |
 
 ## 4. `mace_prepare_data` flags — 30 dests
 
@@ -671,6 +682,7 @@ the set stays mechanical.
 | `model.TimeReversalSymmetrizedMACE` | `TimeReversalSymmetrizedMACE` | `mace/modules/extensions.py:2108` | KEEP — **not CLI-reachable**: like `MagneticSCFMACE`, a wrapper applied programmatically, and the second in-tree consumer for a model-transform hook. It averages the wrapped model over `m` and `-m`, so time-reversal symmetry is exact rather than learned from augmentation | `tests/extensions/magnetic/test_time_reversal.py::test_energy_is_invariant_under_global_moment_reversal` |
 | `model.SHModule` | `SHModule` | `mace/modules/extensions.py:1351` | KEEP — a spherical-harmonics block wrapping `sphericart.torch.SolidHarmonics`, not a model. Notable as a working in-tree precedent for a non-e3nn spherical-harmonics backend | `tests/extensions/magnetic` (indirect) |
 | `model.ChebyshevBasisGeneral` | `ChebyshevBasisGeneral` | `mace/modules/extensions.py:1374` | KEEP — a radial basis living in `extensions.py`, not a model; belongs with the `--radial_type` bases of §3.2 | `tests/unit/test_radial.py::test_chebychev_basis_values` + `tests/unit/test_radial.py::test_chebychev_ignores_r_max_and_diverges_outside_the_unit_interval` |
+| `model.MagneticNonSOCScaleShiftMACE` | `MagneticNonSOCScaleShiftMACE` | `mace/modules/extensions.py:2673` | KEEP — the CLI-reachable non-SOC magnetic model | `tests/extensions/magnetic/test_nonsoc_equivariance.py` + `tests/extensions/magnetic/test_nonsoc_parity.py` |
 
 ## 7. String→class registries (21)
 
@@ -701,6 +713,11 @@ surface.
 | `reg.tanh` | `tanh` — gate_dict | `mace/modules/__init__.py:98` | KEEP | `tests/unit/test_gate.py::test_custom_activations` |
 | `reg.abs` | `abs` — gate_dict | `mace/modules/__init__.py:97` | KEEP | `tests/unit/test_gate_registry.py::test_the_registry_maps_every_cli_value_to_its_callable` |
 | `reg.None` | `None` — gate_dict | `mace/modules/__init__.py:100` | KEEP — the string `"None"`, meaning no gate | `tests/unit/test_gate_registry.py::test_a_model_builds_and_runs_with_every_gate` |
+| `reg.MagneticRealAgnosticNonSpinOrbitCoupledDensityInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityInteractionBlock` — interaction_classes | `mace/modules/blocks.py:2101` | KEEP — the non-SOC magnetic interaction | `tests/extensions/magnetic/test_nonsoc_equivariance.py` |
+| `reg.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock` — interaction_classes | `mace/modules/blocks.py:2410` | KEEP — the non-SOC interaction with the cutoff envelope applied once (energy continuous at r_max) | `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` |
+| `reg.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock` — interaction_classes | `mace/modules/blocks.py:2787` | KEEP — product-basis radial variant of the envelope block | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `reg.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock` — interaction_classes | `mace/modules/blocks.py:2807` | KEEP — joint radial variant | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `reg.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock` — interaction_classes | `mace/modules/blocks.py:2825` | KEEP — low-rank radial variant | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
 
 ## 7b. Blocks, radial bases, contractions, transforms and calculator classes (46)
 
@@ -747,6 +764,15 @@ used to pass the gate in silence.
 | `block.MagneticRealAgnosticSpinOrbitCoupledDensityInteractionBlock` | `MagneticRealAgnosticSpinOrbitCoupledDensityInteractionBlock` | `mace/modules/blocks.py:1632` | KEEP — the SOC magnetic interaction | `tests/extensions/magnetic/test_magmace.py::test_run_magnetic_scf` |
 | `block.MagneticRealAgnosticResidueSpinOrbitCoupledDensityInteractionBlock` | `MagneticRealAgnosticResidueSpinOrbitCoupledDensityInteractionBlock` | `mace/modules/blocks.py:1785` | MERGE — the residual SOC variant | `tests/extensions/magnetic/test_magnetic_interaction_variants.py::test_the_residual_soc_interaction_builds_and_runs` |
 | `block.EquivariantProductBasisWithSelfMagmomBlock` | `EquivariantProductBasisWithSelfMagmomBlock` | `mace/modules/blocks.py:517` | KEEP — the product basis that carries the site's own moment | `tests/extensions/magnetic/test_magmace.py::test_magnetic_mace_registers_all_trainable_parameters` (built by `MagneticMACE.__init__` for every layer) |
+| `block.MagneticRealAgnosticNonSpinOrbitCoupledDensityInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityInteractionBlock` | `mace/modules/blocks.py:2101` | KEEP — the non-SOC magnetic interaction | `tests/extensions/magnetic/test_nonsoc_equivariance.py` + `tests/extensions/magnetic/test_nonsoc_center_spin.py` |
+| `block.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeInteractionBlock` | `mace/modules/blocks.py:2410` | KEEP — envelope applied once to weights and densities | `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` |
+| `block.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeProductRadialInteractionBlock` | `mace/modules/blocks.py:2787` | KEEP — product-basis radial variant | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `block.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeJointRadialInteractionBlock` | `mace/modules/blocks.py:2807` | KEEP — joint radial variant | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `block.MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock` | `MagneticRealAgnosticNonSpinOrbitCoupledDensityEnvelopeLowRankRadialInteractionBlock` | `mace/modules/blocks.py:2825` | KEEP — low-rank radial variant | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `block.ProductRadial` | `ProductRadial` | `mace/modules/blocks.py:2729` | KEEP — radial helper of the product-radial block | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `block.LowRankProductRadial` | `LowRankProductRadial` | `mace/modules/blocks.py:2751` | KEEP — radial helper of the low-rank block | `tests/extensions/magnetic/test_nonsoc_product_radial.py` |
+| `block.EdgeIndependentWeights` | `EdgeIndependentWeights` | `mace/modules/blocks.py:2768` | KEEP — edge-independent tensor-product weights of the joint-radial block | ⚠️ gap (only reached through `tests/extensions/magnetic/test_nonsoc_product_radial.py`; no direct test) |
+| `block.EquivariantProductBasisNonSOCWithSelfMagmomBlock` | `EquivariantProductBasisNonSOCWithSelfMagmomBlock` | `mace/modules/blocks.py:644` | KEEP — non-SOC product basis with the centre moment | `tests/extensions/magnetic/test_nonsoc_equivariance.py` |
 | `contraction.SymmetricContraction` | `SymmetricContraction` | `mace/modules/symmetric_contraction.py:26` | KEEP — the many-body contraction the accelerated backends replace | `tests/unit/test_modules.py::test_symmetric_contraction` |
 | `contraction.Contraction` | `Contraction` | `mace/modules/symmetric_contraction.py:91` | KEEP — one correlation order of it | `tests/unit/test_modules.py::test_symmetric_contraction_zeroes_the_unreachable_correlation_order` |
 | `contraction.EmptyParam` | `EmptyParam` | `mace/modules/symmetric_contraction.py:269` | MERGE — weight bookkeeping for an unreachable order, not a feature | `tests/unit/test_modules.py::test_symmetric_contraction_zeroes_the_unreachable_correlation_order` |
@@ -820,6 +846,7 @@ only the bag spells.
 | `calc.param.compute_atomic_stresses` | `compute_atomic_stresses` — read from `**kwargs` on MACECalculator | `mace/calculators/mace.py:216` | KEEP — decides whether `stresses` and `virials` are implemented properties at all | `tests/golden/test_tiny_anchors.py::test_the_two_per_atom_stress_routes_land_on_one_channel` |
 | `calc.param.model_path` | `model_path` — read from `**kwargs` on MACECalculator | `mace/calculators/mace.py:162` | DROP — deprecated singular alias for `model_paths`; it warns and forwards, and refuses when both are given | — |
 | `calc.param.magmom_key` | `magmom_key` — MagneticMACECalculator | `mace/calculators/mace.py:993` | KEEP — property-key convention; `MagneticMACECalculator` only | `tests/extensions/magnetic` |
+| `calc.param.enable_nonsoc_cuda_kernel` | `enable_nonsoc_cuda_kernel` — MagneticMACECalculator | `mace/calculators/mace.py:1208` | KEEP — opt-in fused CUDA kernel for non-SOC evaluation | `tests/extensions/magnetic/test_nonsoc_cuda_kernel.py` |
 
 ### 9.2 Exports (`mace/calculators/__init__.py`, 9)
 
@@ -913,6 +940,7 @@ move and which is absorbed into a declared observable.
 | `out.model.scf_steps` | `scf_steps` — first declared by `MagneticSCFMACE` | `mace/modules/extensions.py:2102` | MERGE — SCF solver diagnostics belong to the model-transform hook, not to the model's output contract | `tests/extensions/magnetic::test_run_magnetic_scf` |
 | `out.model.scf_energy_history` | `scf_energy_history` — first declared by `MagneticSCFMACE` | `mace/modules/extensions.py:2099` | MERGE — idem | `tests/extensions/magnetic::test_run_magnetic_scf` |
 | `out.model.equilibrated_magmom` | `equilibrated_magmom` — first declared by `MagneticSCFMACE` | `mace/modules/extensions.py:2103` | KEEP — the converged magnetic moments are a result, not a diagnostic | `tests/extensions/magnetic::test_run_magnetic_scf` |
+| `out.model.cutoff` | `cutoff` — first declared by MagneticNonSOCScaleShiftMACE | `mace/modules/extensions.py:2874` | KEEP — per-edge envelope u(r_ij) returned for the envelope blocks | `tests/extensions/magnetic/test_nonsoc_cutoff_continuity.py` |
 
 ## 12. Calculator and eval output keys (31 + 13)
 
@@ -996,6 +1024,7 @@ the one configuration channel that leaves no trace in the run metadata.
 | `env.MACE_ASE_PAD_NUM_ATOMS` | `MACE_ASE_PAD_NUM_ATOMS` | `mace/calculators/mace.py:411` | KEEP — the calculator's padding override, as an explicit config field in v1 | `tests/workflows/test_cli_contracts.py::test_padding_through_the_two_environment_variables_behaves_identically` |
 | `env.MACE_ASE_PAD_NUM_EDGES` | `MACE_ASE_PAD_NUM_EDGES` | `mace/calculators/mace.py:413` | KEEP — idem | `tests/workflows/test_cli_contracts.py::test_padding_through_the_two_environment_variables_behaves_identically` |
 | `env.MACE_USE_CUEQ_CG` | `MACE_USE_CUEQ_CG` | `mace/tools/cg.py:23` | DROP — the variable goes, not the capability: an environment variable that silently changes model numerics is unreproducible and never lands in the run metadata; it is what makes machine-to-machine differences unexplainable. The CG source becomes a backend decision recorded in the resolved config | — |
+| `env.MACE_NONSOC_CUDA_CACHE` | `MACE_NONSOC_CUDA_CACHE` | `mace/modules/nonsoc_cuda/__init__.py:71` | KEEP — build cache directory of the optional non-SOC CUDA kernel | ⚠️ gap (no test sets it; belongs in `tests/extensions/magnetic/test_nonsoc_cuda_kernel.py`) |
 
 Three further variables are read but are not MACE's own namespace, so they are not in the gated
 set:
