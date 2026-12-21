@@ -2752,6 +2752,10 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
                         "combined with an envelope interaction block."
                     )
             self.radial_embedding.apply_cutoff = False
+        else:
+            # Blocks without `cutoff` expect the envelope inside edge_feats; the develop
+            # parent switches it off for the magnetic models (#1806), so switch it back.
+            self.radial_embedding.apply_cutoff = True
 
         # Per-layer hidden irreps (single value -> uniform list; backward compatible).
         # NB: o3.Irreps subclasses tuple, so check it before list/tuple.
