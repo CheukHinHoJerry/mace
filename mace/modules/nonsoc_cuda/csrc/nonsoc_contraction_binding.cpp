@@ -33,7 +33,16 @@ static Tables make_tables(const std::vector<torch::Tensor>& t, const torch::Devi
   TORCH_CHECK(t[8].size(0) == t[9].size(0) && t[11].size(0) == t[12].size(0) && t[8].size(0) == t[11].size(0),
               "spin CSR tables inconsistent");
   TORCH_CHECK(t[10].size(0) == 4097, "t_ptr must have 4097 entries");
-  return Tables{I(0), I(1), I(2), I(3), I(4), I(5), D(6), I(7), I(8), D(9), I(10), I(11), D(12), I(13), I(14)};
+  TORCH_CHECK(t[16].size(0) == t[13].size(0) && t[18].size(0) == t[13].size(0) && t[15].size(0) >= 1 &&
+              t[17].size(0) >= 1, "owner tables inconsistent");
+  TORCH_CHECK(t[19].size(0) == (t[13].size(0) + 31) / 32 + 1 && t[22].size(0) == t[13].size(0) &&
+              t[20].size(0) == t[21].size(0) && t[20].size(0) % 32 == 0, "SELL tables by Q inconsistent");
+  TORCH_CHECK(t[23].size(0) == 4096 / 32 + 1 && t[24].size(0) == t[25].size(0) && t[24].size(0) % 32 == 0 &&
+              t[26].size(0) == 4096,
+              "SELL tables by triple inconsistent");
+  return Tables{I(0), I(1), I(2), I(3), I(4), I(5), D(6), I(7), I(8), D(9), I(10), I(11), D(12), I(13), I(14),
+                I(15), I(16), I(17), I(18), I(19), I(20), D(21), I(22), I(23), I(24), D(25), I(26),
+                (int)t[15].size(0) - 1, (int)t[17].size(0) - 1};
 }
 
 static void check(const torch::Tensor& x, const torch::Tensor& W, const torch::Tensor& species, const torch::Tensor& centre) {
@@ -60,8 +69,10 @@ torch::Tensor nu3_forward(torch::Tensor x, torch::Tensor W, torch::Tensor specie
   const int B = x.size(0), A = x.size(1), K = W.size(1), P = W.size(2), NC = centre.size(1);
   const Tables T = make_tables(tables, x.device(), K);
   const int Q = tables[13].size(0);
+  TORCH_CHECK(T.ncq <= NC && T.pq <= P, "tables reference more centre columns / weight rows than given");
+  const auto Wp = W.permute({0, 1, 3, 2}).contiguous();   // [E,K,A,P]: one contiguous row per (k, channel)
   auto partial = torch::empty({B, A, K}, x.options());
-  C10_CUDA_CHECK(nonsoc_nu3_fwd_launch(T, x.data_ptr<double>(), W.data_ptr<double>(), species.data_ptr<int64_t>(),
+  C10_CUDA_CHECK(nonsoc_nu3_fwd_launch(T, x.data_ptr<double>(), Wp.data_ptr<double>(), species.data_ptr<int64_t>(),
                                        centre.data_ptr<double>(), B, A, K, P, NC, Q, partial.data_ptr<double>(),
                                        c10::cuda::getCurrentCUDAStream().stream()));
   return partial;
@@ -90,11 +101,13 @@ std::vector<torch::Tensor> nu3_backward(torch::Tensor x, torch::Tensor W, torch:
               "grad_out must be float64 [B,A] on the device of x");
   const Tables T = make_tables(tables, x.device(), K);
   const int Q = tables[13].size(0);
+  TORCH_CHECK(T.ncq <= NC && T.pq <= P, "tables reference more centre columns / weight rows than given");
   const int KG = k_groups((long)B * A, K, (int)kg_override);
+  const auto Wp = W.permute({0, 1, 3, 2}).contiguous();   // [E,K,A,P]
   auto dx = torch::empty({B, A, KG, 256}, x.options());
   auto dc = torch::empty({B, A, KG, NC}, x.options());
   auto dw = want_w ? torch::empty({B, A, K, P}, x.options()) : torch::empty({0}, x.options());
-  C10_CUDA_CHECK(nonsoc_nu3_bwd_launch(T, x.data_ptr<double>(), W.data_ptr<double>(), species.data_ptr<int64_t>(),
+  C10_CUDA_CHECK(nonsoc_nu3_bwd_launch(T, x.data_ptr<double>(), Wp.data_ptr<double>(), species.data_ptr<int64_t>(),
                                        centre.data_ptr<double>(), grad_out.data_ptr<double>(), B, A, K, KG, P, NC, Q,
                                        dx.data_ptr<double>(), dc.data_ptr<double>(),
                                        want_w ? dw.data_ptr<double>() : nullptr,

@@ -128,7 +128,7 @@ def load_extension(verbose: bool = False):
 # Sparse tables
 # ---------------------------------------------------------------------------------------
 class Tables(list):
-    """The 15 device tables the kernel reads, with the limits they were validated against."""
+    """The 27 device tables the kernel reads, with the limits they were validated against."""
 
     n_k = min_p = min_nc = 0
 
@@ -163,7 +163,7 @@ def build_tables(contraction) -> Dict[str, torch.Tensor]:
 
 
 def device_tables(contraction, device) -> Tables:
-    """The 15 int32/float64 tables in the order the binding expects (nonsoc_tables.h),
+    """The 27 int32/float64 tables in the order the binding expects (nonsoc_tables.h),
     validated once, cached per contraction and device."""
     per_device = _TABLES.setdefault(contraction, {})
     key = str(device)
@@ -212,10 +212,64 @@ def device_tables(contraction, device) -> Tables:
         i32(q_ptr), i32(t["um_t"]), f64(t["um_val"]),
         i32(t_ptr), i32(t["um_q"][order]), f64(t["um_val"][order]),
         i32(t["w_index"]), i32(t["c_index"]),
+        *map(i32, _owner_csr(t["c_index"])), *map(i32, _owner_csr(t["w_index"])),
+        *_sell_by_q(t, device), *_sell_by_triple(t, order, t_ptr, device),
     ])
     tables.n_k, tables.min_p, tables.min_nc = K, n_p, n_c
     per_device[key] = tables
     return tables
+
+
+def _owner_csr(owner: torch.Tensor):
+    """Q grouped by owner (centre column or weight row), for the backward's destination-owned
+    reductions: ptr [n+1] and the Q of each group in ascending order."""
+    owner = owner.cpu().long()
+    n = int(owner.max()) + 1
+    ptr = torch.zeros(n + 1, dtype=torch.long)
+    ptr[1:] = torch.cumsum(torch.bincount(owner, minlength=n), 0)
+    return ptr, torch.argsort(owner * owner.numel() + torch.arange(owner.numel()))
+
+
+def _sell(rows, device):
+    """Sliced ELL with slices of 32 rows (one warp): entry j of row r is stored at
+    ptr[r // 32] + 32 j + r % 32, padded with (index 0, value 0) to the slice's longest row,
+    so a warp reads 32 consecutive entries per step. rows: (index, value) per row, in order."""
+    ptr, idx, val = [0], [], []
+    for s0 in range(0, len(rows), 32):
+        block = rows[s0:s0 + 32]
+        width = max((len(r[0]) for r in block), default=0)
+        ii = torch.zeros(width, 32, dtype=torch.long)
+        vv = torch.zeros(width, 32, dtype=torch.float64)
+        for lane, (ri, rv) in enumerate(block):
+            ii[: len(ri), lane] = ri
+            vv[: len(rv), lane] = rv
+        idx.append(ii.reshape(-1))
+        val.append(vv.reshape(-1))
+        ptr.append(ptr[-1] + 32 * width)
+    as_i32 = lambda v: torch.as_tensor(v).to(device=device, dtype=torch.int32).contiguous()
+    return as_i32(ptr), as_i32(torch.cat(idx)), torch.cat(val).to(device).contiguous()
+
+
+def _sorted_sell(rows, device):
+    """_sell of the rows sorted by length (longest first: little padding), plus the
+    permutation (sorted row -> original row)."""
+    perm = torch.argsort(-torch.tensor([len(r[0]) for r in rows]), stable=True)
+    ptr, idx, val = _sell([rows[int(p)] for p in perm], device)
+    return ptr, idx, val, perm.to(device=device, dtype=torch.int32)
+
+
+def _sell_by_q(t, device):
+    """Spin projection by Q for the H gathers; index = padded C address t + t // 16."""
+    q, tt, v = t["um_q"].cpu(), t["um_t"].cpu(), t["um_val"].cpu().double()
+    rows = [(tt[q == r] + (tt[q == r] >> 4), v[q == r]) for r in range(t["n_q"])]
+    return _sorted_sell(rows, device)
+
+
+def _sell_by_triple(t, order, t_ptr, device):
+    """Spin projection by triple for the backward's Cbar gather; index = Q."""
+    tq, tv = t["um_q"].cpu()[order], t["um_val"].cpu().double()[order]
+    rows = [(tq[int(t_ptr[r]):int(t_ptr[r + 1])], tv[int(t_ptr[r]):int(t_ptr[r + 1])]) for r in range(_NS**3)]
+    return _sorted_sell(rows, device)
 
 
 # ---------------------------------------------------------------------------------------

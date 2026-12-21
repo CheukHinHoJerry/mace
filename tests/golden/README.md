@@ -5,7 +5,7 @@ framework-agnostic comparison harness, a fixed set of structures, two tiny
 model checkpoints, and the outputs those checkpoints produce today. Nothing
 here is regenerated as a side effect of another change.
 
-```
+```text
 harness.py            the shared machinery: fixtures, snapshot schema,
                       tolerance table, comparison
 calculator_keys.py    what this repo's calculators call each channel, and
@@ -43,6 +43,15 @@ to one list, one enumeration in `regenerate.py`, or one section of this file,
 every pair of them conflicts. `regenerate.py` therefore discovers its targets
 instead of naming them, and this file describes the rule instead of listing
 the families.
+
+## One manifest, several periodic tables
+
+**Every consumer selects its own subset by chemistry** —
+`load_fixtures(elements=model.atomic_numbers)` — because the families do not
+share a periodic table, and handing a three-element H/C/O anchor an iron
+structure is a missing z-table entry rather than a tolerance failure. The
+no-argument call returns everything, which is a set no single model can
+evaluate; an empty selection raises rather than passing quietly.
 
 ## The harness never imports the framework
 
@@ -122,6 +131,7 @@ Naming the surface buys two things a flat map cannot express:
   every forward and the per-atom virial in the calculator's results, which
   has no key for the graph one at all. A flat map had to pick one and
   mis-shape the other.
+
 * **one quantity, two layouts.** The per-atom stress is `(n_atoms, 3, 3)`
   from the model and Voigt-6 from the calculator. A plain alias is a shape
   failure; a channel each is worse, because both would hold the same physics

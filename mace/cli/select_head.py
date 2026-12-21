@@ -33,23 +33,25 @@ def main():
     parser.add_argument("model_file", help="input model file path")
     args = parser.parse_args()
 
-    model = torch.load(args.model_file, map_location=args.target_device)
+    model = torch.load(
+        args.model_file, map_location=args.target_device, weights_only=False
+    )
     torch.set_default_dtype(next(model.parameters()).dtype)
 
     if args.list_heads:
         print("Available heads:")
         print("\n".join(["  " + h for h in model.heads]))
     else:
-
+        model_single = remove_pt_head(model, args.head_name)
         if args.output_file is None:
+            head_name = model_single.heads[0]
             args.output_file = (
                 args.model_file
                 + "."
-                + args.head_name
+                + head_name
                 + ("." + args.target_device if (args.target_device is not None) else "")
             )
 
-        model_single = remove_pt_head(model, args.head_name)
         if args.target_device is not None:
             target_device = str(next(model.parameters()).device)
             model_single.to(target_device)

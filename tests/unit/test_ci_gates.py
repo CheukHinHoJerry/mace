@@ -1,6 +1,6 @@
-"""The two CI gates that cannot check themselves.
+"""The CI gates that cannot check themselves.
 
-Both things this file guards failed the same way once: green, and measuring
+Everything this file guards failed the same way once: green, and measuring
 nothing.
 
 * The nightly `benchmarks` job ran a directory whose only test was marked
@@ -19,8 +19,14 @@ nothing.
   rather than a floor whose subject moved. The floors are explicitly supposed
   to migrate to `mace_core`/`mace_torch` as capabilities port, so the
   rename-without-moving-the-floor case is the expected one, not a freak.
+* A capability whose tests exist but which no job names in `require-caps` is
+  the skip-o-fail contract with nothing on the other end: every test that
+  needs it skips in every job, and the suite reports success by absence. That
+  is how the `--wandb` flags stayed untested while a test file for them was
+  in the tree -- the client is an extra, nothing installed it, and the file
+  skipped everywhere.
 
-These live in tests/unit rather than beside what they describe because both
+These live in tests/unit rather than beside what they describe because they
 belong in a PR-gating job: tests/benchmarks is nightly-only by construction,
 so a guard placed there would find the hole a day after it was dug.
 """
@@ -32,7 +38,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Set
 
 import pytest
 import yaml
@@ -40,6 +46,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NIGHTLY = REPO_ROOT / ".github" / "workflows" / "nightly.yaml"
 GITLAB_PIPELINE = REPO_ROOT / ".github" / "gitlab" / "ci.yml"
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
 pytestmark = pytest.mark.skipif(
     not NIGHTLY.is_file(), reason="workflow definitions are not part of an install"
@@ -106,7 +113,7 @@ def test_every_floor_is_a_usable_percentage():
 
 
 def test_the_floors_are_enforced_after_the_shards_are_combined():
-    """Not inside a shard, and not in the PR job -- both measure something else.
+    """Not inside a shard, and not in ci-core's coverage job -- both measure something else.
 
     A shard holds a third of the suite, so a module exercised entirely by
     tests that landed in another group would fail its own floor; the ci-core
@@ -130,8 +137,8 @@ def test_the_floors_are_enforced_after_the_shards_are_combined():
         step.get("run", "") for step in core["jobs"]["coverage"]["steps"]
     )
     assert "--fail-under" not in core_runs, (
-        "the per-PR coverage job is informative by design: it measures the "
-        "deterministic PR slice, which is a different denominator"
+        "ci-core's coverage job is informative by design: it measures "
+        "tests/unit + tests/workflows, which is a different denominator"
     )
 
 
@@ -399,3 +406,211 @@ def test_the_coverage_job_installs_every_capability_it_requires():
     assert str(_run_tests_step("coverage-full")["allow-network"]) == "true", (
         "coverage-full requires the network capability, so it must allow network"
     )
+
+
+# ---------------------------------------------------------------------------
+# Capabilities and the jobs that guarantee them
+# ---------------------------------------------------------------------------
+
+_CAPS_KEYS = ("require-caps", "MACE_REQUIRE_CAPS")
+
+
+def _guaranteed_capabilities() -> Set[str]:
+    """Every capability some pipeline promises to have installed.
+
+    A recursive walk of the workflows rather than a per-job reader, because the
+    promise is spelled two ways there: the `require-caps` input of the run-tests
+    action, and a plain `MACE_REQUIRE_CAPS` env on a job that calls pytest
+    itself. The GitLab pipeline is read as text instead -- it uses GitLab's
+    `!reference` tag, which `yaml.safe_load` refuses -- so only its quoted
+    `REQUIRE_CAPS` values are matched, never the prose that mentions the name.
+
+    The other direction needs no test here: a required capability that is not a
+    capability at all is a `pytest.UsageError` from `pytest_configure`, so the
+    job that misspells one fails on its first collection.
+    """
+    found: Set[str] = set()
+
+    def record(value: str) -> None:
+        found.update(cap.strip() for cap in value.split(",") if cap.strip())
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in _CAPS_KEYS and isinstance(value, str):
+                    record(value)
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for path in sorted(WORKFLOWS.glob("*.yaml")) + sorted(WORKFLOWS.glob("*.yml")):
+        walk(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+    pipeline = GITLAB_PIPELINE.read_text(encoding="utf-8")
+    for match in re.finditer(r'REQUIRE_CAPS:\s*"([^"]*)"', pipeline):
+        record(match.group(1))
+    return found
+
+
+def test_every_capability_is_guaranteed_by_some_job():
+    """A capability no job requires can only ever skip, and skips read as green.
+
+    The probe is the point: locally an absent optional dependency has to skip.
+    What makes the skip a hole is a capability that is *never* required
+    anywhere, because then no run distinguishes "this feature works" from "this
+    feature was never installed".
+    """
+    from tests.conftest import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+        CAPABILITY_PROBES,
+    )
+
+    orphans = sorted(set(CAPABILITY_PROBES) - _guaranteed_capabilities())
+    assert not orphans, (
+        f"no CI job guarantees {orphans} via require-caps / MACE_REQUIRE_CAPS, "
+        f"so every test marked with one of them skips in every job and the "
+        f"suite is green by absence. Either give the capability a job that "
+        f"installs it and names it, or drop the marker."
+    )
+
+
+# ---------------------------------------------------------------------------
+# the cueq wheel extras
+#
+# The `cueq*` extras name wheels the suite cannot assert anything about: the only
+# failure mode of an extras group is a job resolving it, and no test inside the
+# suite can resolve the suite's own dependencies. The GPU pipeline installs
+# cueq-cuda-13 and nothing installs the rest, so the job is the only place the
+# others are checked at all.
+#
+# The job derives its list from setup.cfg rather than naming the extras, and
+# these tests hold it to that: an extras group added or retired there is then
+# covered without an edit in the workflow, and neither file can drift from the
+# other while nobody is looking.
+# ---------------------------------------------------------------------------
+
+
+def _declared_cueq_extras() -> list:
+    import configparser  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
+
+    config = configparser.ConfigParser()
+    config.read(REPO_ROOT / "setup.cfg", encoding="utf-8")
+    return [
+        name
+        for name in config["options.extras_require"]
+        if name.startswith("cueq")
+    ]
+
+
+CUEQ_STEP = "Resolve every cueq extra"
+
+
+def _lint_job() -> dict:
+    core = yaml.safe_load((WORKFLOWS / "ci-core.yaml").read_text(encoding="utf-8"))
+    return core["jobs"]["lint"]
+
+
+def _cueq_job_script() -> str:
+    return "\n".join(
+        step.get("run", "")
+        for step in _lint_job()["steps"]
+        if step.get("name") == CUEQ_STEP
+    )
+
+
+def test_the_lint_checkout_holds_the_history_the_attribution_step_reads():
+    """A shallow checkout lacks the PR's base commit, so `git log base..head` fails."""
+    checkout = next(
+        step
+        for step in _lint_job()["steps"]
+        if str(step.get("uses", "")).startswith("actions/checkout")
+    )
+    assert checkout.get("with", {}).get("fetch-depth") == 0
+
+
+def test_a_pr_job_resolves_the_cueq_extras():
+    assert _cueq_job_script(), f"the lint job has no {CUEQ_STEP!r} step"
+    nightly_steps = [
+        step.get("name") for job in _nightly()["jobs"].values() for step in job.get("steps", [])
+    ]
+    assert CUEQ_STEP not in nightly_steps, (
+        "one copy only, and the PR gate is the useful one"
+    )
+
+
+def test_setup_cfg_declares_the_extras_the_job_resolves():
+    """setup.cfg is the list, and there has to be one to read: a section rename
+    would leave the loop iterating over nothing and the job passing on air."""
+    declared = _declared_cueq_extras()
+
+    assert "cueq" in declared
+    assert [name for name in declared if name.startswith("cueq-cuda-")], (
+        "no CUDA-major ops extra is declared, so the job resolves the frontend only"
+    )
+
+
+def test_the_job_fails_when_the_derived_list_is_empty():
+    """The failure mode a derived list adds: an empty `for` runs no pip, leaves
+    `status` at 0, and reports green having resolved nothing. Reading setup.cfg
+    from the test proves the file is fine, not that the job's own parse found
+    anything, so the guard has to live in the script."""
+    script = _cueq_job_script()
+
+    assert '-z "$extras"' in script, "an empty derivation is not caught"
+    guard = script.split('-z "$extras"', 1)[1].split("fi", 1)[0]
+    assert "exit 1" in guard, "the empty case is reported but not failed"
+
+
+def test_the_job_reads_the_extras_out_of_setup_cfg():
+    """Rather than naming them. A list written in the workflow goes stale in the
+    direction nothing checks: an extra retired from setup.cfg leaves the job
+    resolving a name pip only warns about, so it stays green while covering one
+    fewer group than it claims."""
+    script = _cueq_job_script()
+
+    assert "options.extras_require" in script and "setup.cfg" in script
+    # The bare `cueq` is exempt: it is the prefix the derivation filters on, so
+    # the string is in the script either way. The per-major names are the ones
+    # that would be a written-out list.
+    named = [
+        name
+        for name in _declared_cueq_extras()
+        if name.startswith("cueq-cuda-") and name in script
+    ]
+    assert not named, (
+        f"the job names {named} instead of deriving them, so setup.cfg and the "
+        f"workflow can disagree"
+    )
+
+
+def test_the_job_needs_no_gpu():
+    """The reason this can gate a PR at all: the ops wheels are manylinux
+    artifacts, so resolving them wants no device. If it ever moves to a GPU
+    runner, the rows that point at it are pointing somewhere much more expensive.
+    """
+    assert _lint_job()["runs-on"] == "ubuntu-latest"
+
+
+def test_the_job_names_no_platform_tag():
+    """pip matches a platform tag exactly when it is given one, so naming
+    `manylinux_2_17` resolves nothing for the packages that ship
+    `manylinux_2_28`, and naming several resolves nothing at all. The runner's
+    own tags are the only set that is right for every one of these wheels.
+    """
+    assert "--platform" not in _cueq_job_script()
+
+
+def test_the_job_only_resolves_and_does_not_install():
+    """`--dry-run` is the whole assertion: nothing here needs the wheels on
+    disk, only proof that a resolver can find them."""
+    assert "--dry-run" in _cueq_job_script()
+
+
+def test_a_failure_to_resolve_fails_the_job():
+    """The loop must not swallow the failure: a green job that resolved nothing is
+    the state these rows were already in.
+    """
+    script = _cueq_job_script()
+
+    assert "status=1" in script
+    assert 'exit "$status"' in script

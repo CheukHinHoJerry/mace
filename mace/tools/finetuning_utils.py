@@ -25,6 +25,56 @@ def _copy_radial_weights(
     getattr(dst, attr).data.copy_(getattr(src, attr).data)
 
 
+def _head_repeat_factor(model_foundations: torch.nn.Module, model_heads: list) -> int:
+    num_heads_foundation = len(getattr(model_foundations, "heads", ["Default"]))
+    if num_heads_foundation not in (1, len(model_heads)):
+        raise ValueError(
+            f"Cannot map {num_heads_foundation} foundation heads onto {len(model_heads)} target heads"
+        )
+    return len(model_heads) // num_heads_foundation
+
+
+def _copy_scale_shift(
+    model: torch.nn.Module,
+    model_foundations: torch.nn.Module,
+    model_heads: list,
+    use_scale: bool,
+    use_shift: bool,
+) -> None:
+    if getattr(model_foundations, "scale_shift", None) is None or not hasattr(
+        model, "scale_shift"
+    ):
+        return
+    if not (use_scale or use_shift):
+        return
+    repeats = _head_repeat_factor(model_foundations, model_heads)
+    if use_scale:
+        model.scale_shift.scale = model_foundations.scale_shift.scale.repeat(
+            repeats
+        ).clone()
+    if use_shift:
+        model.scale_shift.shift = model_foundations.scale_shift.shift.repeat(
+            repeats
+        ).clone()
+
+
+def _same_embedding_spec(spec: dict, other: dict) -> bool:
+    """Whether two joint-embedding specs build the same embedder.
+
+    Optional keys count with their defaults (e.g. a foundation saved before
+    num_hidden_layers existed omits it), and the data key a feature is read
+    from does not change the embedder, so it is left out.
+    """
+    # mace.modules imports mace.tools, which imports this module
+    from mace.modules.embeddings import embedding_spec_with_defaults
+
+    def embedder_fields(spec: dict) -> dict:
+        spec = embedding_spec_with_defaults(spec)
+        return {name: value for name, value in spec.items() if name != "key"}
+
+    return embedder_fields(spec) == embedder_fields(other)
+
+
 def load_foundations_elements(
     model: torch.nn.Module,
     model_foundations: torch.nn.Module,
@@ -32,7 +82,6 @@ def load_foundations_elements(
     load_readout=False,
     use_shift=True,
     use_scale=True,
-    max_L=2,
     default_dtype: Optional[torch.dtype] = None,
 ):
     """Dispatch loader: magnetic models use a specialized skip-tp / magmom-skip-tp
@@ -51,7 +100,7 @@ def load_foundations_elements(
         )
     if "Magnetic" in str(model.__class__.__name__):
         return load_foundations_elements_magnetic(
-            model, model_foundations, table, load_readout, use_shift, use_scale, max_L
+            model, model_foundations, table, load_readout, use_shift, use_scale
         )
     return load_foundations_elements_default(
         model,
@@ -60,7 +109,6 @@ def load_foundations_elements(
         load_readout,
         use_shift,
         use_scale,
-        max_L,
         default_dtype=default_dtype,
     )
 
@@ -184,7 +232,6 @@ def load_foundations_elements_default(
     load_readout=False,
     use_shift=True,
     use_scale=True,
-    max_L=2,
     default_dtype: Optional[torch.dtype] = None,
 ):
     """
@@ -200,10 +247,25 @@ def load_foundations_elements_default(
         model_foundations.node_embedding.linear.weight.shape[0]
         // num_species_foundations
     )
+    # Generic positional copy first: everything the explicit transfer below
+    # handles (element reordering, head repetition) is overwritten afterwards,
+    # so only the keys the target owns need to be excluded here.
+    target_owned = (
+        "atomic_numbers",
+        "atomic_energies_fn.",
+        "scale_shift.",
+    )
+    if not load_readout:
+        target_owned += ("readouts.",)
+    model_state = model.state_dict()
+    for name, param in model_foundations.state_dict().items():
+        if name.startswith(target_owned) or name not in model_state:
+            continue
+        if model_state[name].shape == param.shape:
+            model_state[name].copy_(param)
     indices_weights = [z_table.z_to_index(z) for z in new_z_table.zs]
     num_radial = model.radial_embedding.out_dim
     num_species = len(indices_weights)
-    max_ell = model.spherical_harmonics._lmax  # pylint: disable=protected-access
     model.node_embedding.linear.weight = torch.nn.Parameter(
         model_foundations.node_embedding.linear.weight.view(
             num_species_foundations, -1
@@ -241,15 +303,17 @@ def load_foundations_elements_default(
                 dim = spec["emb_dim"]
                 head_slices[name] = slice(head_start, head_start + dim)
                 head_start += dim
-            for embedding_spec in model_specs.items():
+            for spec_name, spec in model_specs.items():
 
-                spec_name = embedding_spec[0]
+                # embedding spec is the same as that in foundation model (ideal)
+                matches = spec_name in foundation_specs and _same_embedding_spec(
+                    spec, foundation_specs[spec_name]
+                )
                 submodule = model.joint_embedding.embedders[spec_name]
                 model_params = dict(submodule.named_parameters())
 
                 for param_name, param in model_params.items():
-                    # embedding spec is the *exactly* the same as that in foundation model (ideal)
-                    if embedding_spec in foundation_specs.items():
+                    if matches:
 
                         foundation_submodule = foundation_embedding.embedders[spec_name]
                         foundation_params = dict(
@@ -260,7 +324,7 @@ def load_foundations_elements_default(
                         torch.nn.init.uniform_(param.data, -0.05, 0.05)
 
                 # Which specs the foundation can supply weights for.
-                if embedding_spec in foundation_specs.items():
+                if matches:
                     spec_names.append(spec_name)
 
             # update head.
@@ -277,13 +341,14 @@ def load_foundations_elements_default(
                 ]
 
     if hasattr(model, "embedding_readout"):
+        repeats = _head_repeat_factor(model_foundations, model_heads)
         for (_, param_1), (_, param_2) in zip(
             model.embedding_readout.named_parameters(),
             model_foundations.embedding_readout.named_parameters(),
         ):
             param_1.data.copy_(
-                param_2.data.reshape(-1, 1)
-                .repeat(1, len(model_heads))
+                param_2.data.reshape(num_channels_foundation, -1)
+                .repeat(1, repeats)
                 .flatten()
                 .clone()
             )
@@ -349,35 +414,19 @@ def load_foundations_elements_default(
                 model_foundations.interactions[i].beta.clone()
             )
         if model.interactions[i].__class__.__name__ in [
-            "RealAgnosticResidualInteractionBlock",
-            "RealAgnosticDensityResidualInteractionBlock",
-        ]:
-            model.interactions[i].skip_tp.weight = torch.nn.Parameter(
-                model_foundations.interactions[i]
-                .skip_tp.weight.reshape(
-                    num_channels_foundation,
-                    num_species_foundations,
-                    num_channels_foundation,
-                )[:, indices_weights, :]
-                .flatten()
-                .clone()
-                / (num_species_foundations / num_species) ** 0.5
-            )
-        elif model.interactions[i].__class__.__name__ in [
             "RealAgnosticResidualNonLinearInteractionBlock",
         ]:
             model.interactions[i].skip_tp.weight = torch.nn.Parameter(
-                model_foundations.interactions[i].skip_tp.weight
+                model_foundations.interactions[i].skip_tp.weight.clone()
             )
         else:
+            # one [mul_in, species, channels] block per path, so this also covers
+            # higher-order irreps (keep_last_layer_irreps, non-residual blocks)
+            foundation_skip = model_foundations.interactions[i].skip_tp.weight
             model.interactions[i].skip_tp.weight = torch.nn.Parameter(
-                model_foundations.interactions[i]
-                .skip_tp.weight.reshape(
-                    num_channels_foundation,
-                    (max_ell + 1),
-                    num_species_foundations,
-                    num_channels_foundation,
-                )[:, :, indices_weights, :]
+                foundation_skip.reshape(
+                    -1, num_species_foundations, num_channels_foundation
+                )[:, indices_weights, :]
                 .flatten()
                 .clone()
                 / (num_species_foundations / num_species) ** 0.5
@@ -395,46 +444,134 @@ def load_foundations_elements_default(
         if hasattr(product, "use_agnostic_product"):
             if product.use_agnostic_product:
                 indices_weights_prod = [0]
-        max_range = max_L + 1 if i < len(model.products) - 1 else 1
-        for j in range(max_range):  # Assuming 3 contractions in symmetric_contractions
-            product.symmetric_contractions.contractions[j].weights_max = (
-                torch.nn.Parameter(
-                    model_foundations.products[i]
-                    .symmetric_contractions.contractions[j]
-                    .weights_max[indices_weights_prod, :, :]
-                    .clone()
-                )
+        # every contraction both models have, whatever their max_L
+        for contraction, contraction_found in zip(
+            product.symmetric_contractions.contractions,
+            model_foundations.products[i].symmetric_contractions.contractions,
+        ):
+            contraction.weights_max = torch.nn.Parameter(
+                contraction_found.weights_max[indices_weights_prod, :, :].clone()
             )
-
-            target_weights = product.symmetric_contractions.contractions[j].weights
-            source_weights = (
-                model_foundations.products[i]
-                .symmetric_contractions.contractions[j]
-                .weights
-            )
-            for k, _ in enumerate(target_weights):
-                target_weights[k] = torch.nn.Parameter(
-                    source_weights[k][indices_weights_prod, :, :].clone()
+            for k, weight in enumerate(contraction_found.weights):
+                contraction.weights[k] = torch.nn.Parameter(
+                    weight[indices_weights_prod, :, :].clone()
                 )
         product.linear.weight = torch.nn.Parameter(
             model_foundations.products[i].linear.weight.clone()
         )
 
     if load_readout:
-        _transfer_readouts(
-            model, model_foundations, num_channels_foundation, model_heads
-        )
+        repeats = _head_repeat_factor(model_foundations, model_heads)
+        # Transferring readouts
+        for i, readout in enumerate(model.readouts):
+            if readout.__class__.__name__ == "LinearReadoutBlock":
+                model_readouts_zero_linear_weight = (
+                    model_foundations.readouts[i]
+                    .linear.weight.view(num_channels_foundation, -1)
+                    .repeat(1, repeats)
+                    .flatten()
+                    .clone()
+                )
+                readout.linear.weight = torch.nn.Parameter(
+                    model_readouts_zero_linear_weight
+                )
+            if readout.__class__.__name__ in [
+                "NonLinearBiasReadoutBlock",
+                "NonLinearReadoutBlock",
+            ]:
+                assert hasattr(readout, "linear_1") or hasattr(
+                    readout, "linear_mid"
+                ), "Readout block must have linear_1 or linear_mid"
+                if hasattr(readout, "linear_1"):
+                    shape_input_1 = (
+                        model_foundations.readouts[i]
+                        .linear_1.__dict__["irreps_out"]
+                        .num_irreps
+                    )
+                    shape_output_1 = readout.linear_1.__dict__["irreps_out"].num_irreps
+                else:
+                    raise ValueError("Readout block must have linear_1")
+                if hasattr(readout, "linear_1"):
+                    model_readouts_one_linear_1_weight = (
+                        model_foundations.readouts[i]
+                        .linear_1.weight.view(num_channels_foundation, -1)
+                        .repeat(1, repeats)
+                        .flatten()
+                        .clone()
+                    )
+                    readout.linear_1.weight = torch.nn.Parameter(
+                        model_readouts_one_linear_1_weight
+                    )
+                    if (
+                        readout.linear_1.bias is not None
+                        and readout.linear_1.bias.numel() > 0
+                    ):
+                        model_readouts_one_linear_1_bias = (
+                            model_foundations.readouts[i]
+                            .linear_1.bias.view(-1)
+                            .repeat(repeats)
+                            .clone()
+                        )
+                        readout.linear_1.bias = torch.nn.Parameter(
+                            model_readouts_one_linear_1_bias
+                        )
+                if hasattr(readout, "linear_mid"):
+                    readout.linear_mid.weight = torch.nn.Parameter(
+                        model_foundations.readouts[i]
+                        .linear_mid.weight.view(
+                            shape_input_1,
+                            shape_input_1,
+                        )
+                        .repeat(repeats, repeats)
+                        .flatten()
+                        .clone()
+                        / ((shape_input_1) / (shape_output_1)) ** 0.5
+                    )
+                    # if it has biases transfer them too
+                    if (
+                        readout.linear_mid.bias is not None
+                        and readout.linear_mid.bias.numel() > 0
+                    ):
+                        readout.linear_mid.bias = torch.nn.Parameter(
+                            model_foundations.readouts[i]
+                            .linear_mid.bias.repeat(repeats)
+                            .clone()
+                        )
+                if hasattr(readout, "linear_2"):
+                    model_readouts_one_linear_2_weight = model_foundations.readouts[
+                        i
+                    ].linear_2.weight.view(shape_input_1, -1).repeat(
+                        repeats, repeats
+                    ).flatten().clone() / (
+                        ((shape_input_1) / (shape_output_1)) ** 0.5
+                    )
+                    readout.linear_2.weight = torch.nn.Parameter(
+                        model_readouts_one_linear_2_weight
+                    )
+                    if (
+                        readout.linear_2.bias is not None
+                        and readout.linear_2.bias.numel() > 0
+                    ):
+                        model_readouts_one_linear_2_bias = (
+                            model_foundations.readouts[i]
+                            .linear_2.bias.view(-1)
+                            .repeat(repeats)
+                            .flatten()
+                            .clone()
+                        )
+                        readout.linear_2.bias = torch.nn.Parameter(
+                            model_readouts_one_linear_2_bias
+                        )
     _handled_attrs = {"interactions", "products", "readouts"}
     for attr_name, module in model.named_children():
         if attr_name in _handled_attrs:
             continue
         if attr_name not in dict(model_foundations.named_children()):
             continue
-        submodules = (
-            list(zip(module, model_foundations.__dict__["_modules"][attr_name]))
-            if isinstance(module, torch.nn.ModuleList)
-            else [(module, getattr(model_foundations, attr_name))]
-        )
+        if isinstance(module, torch.nn.ModuleList):
+            submodules = list(zip(module, getattr(model_foundations, attr_name)))
+        else:
+            submodules = [(module, getattr(model_foundations, attr_name))]
         for sub_new, sub_found in submodules:
             for emb_name in ("source_embedding", "target_embedding"):
                 if not hasattr(sub_new, emb_name):
@@ -457,33 +594,7 @@ def load_foundations_elements_default(
                         / (num_species_foundations / num_species) ** 0.5
                     )
 
-    if getattr(model_foundations, "scale_shift", None) is not None and hasattr(
-        model, "scale_shift"
-    ):
-        if use_scale:
-            model.scale_shift.scale = model_foundations.scale_shift.scale.repeat(
-                len(model_heads)
-            ).clone()
-        if use_shift:
-            model.scale_shift.shift = model_foundations.scale_shift.shift.repeat(
-                len(model_heads)
-            ).clone()
-
-    model_state = model.state_dict()
-    foundation_state = model_foundations.state_dict()
-    for name, param in foundation_state.items():
-        if name not in model_state:
-            continue
-        if not load_readout and name.startswith("readouts."):
-            continue
-        # The joint embedding is transferred spec by spec above. A blanket copy
-        # would re-align the head columns positionally and silently undo it
-        # whenever both heads happen to have the same shape.
-        if name.startswith("joint_embedding."):
-            continue
-        if model_state[name].shape != param.shape:
-            continue
-        model_state[name].copy_(param)
+    _copy_scale_shift(model, model_foundations, model_heads, use_scale, use_shift)
 
     model.to(target_dtype)
 
@@ -627,43 +738,6 @@ def load_foundations_elements_nonsoc(
     return model
 
 
-def _transfer_one_body_magmom(
-    model: torch.nn.Module,
-    model_foundations: torch.nn.Module,
-    indices_weights,
-    n_heads: int,
-) -> None:
-    """Element-remap and head-broadcast the one-body magmom tensors of a single-head
-    magnetic foundation (``onebody_magmombasis_coeffs`` (elements, basis, heads) and
-    ``one_body_magmom_const_correction`` (elements, heads))."""
-    if not getattr(model_foundations, "use_magmom_one_body", False):
-        return
-    if not getattr(model, "use_magmom_one_body", False):
-        raise ValueError(
-            "The foundation model has a one-body magmom term but the fine-tuning model "
-            "was built with --use_magmom_one_body=False."
-        )
-    src = model_foundations.onebody_magmombasis_coeffs.detach()
-    dst = model.onebody_magmombasis_coeffs
-    if src.shape[-1] != 1:
-        raise ValueError(
-            "Fine-tuning from a multi-head magnetic foundation is not supported "
-            f"(one-body coefficients have {src.shape[-1]} heads)."
-        )
-    if dst.shape[1] != src.shape[1]:
-        raise ValueError(
-            f"--num_mag_radial_basis_one_body={dst.shape[1]} does not match the "
-            f"foundation model ({src.shape[1]})."
-        )
-    with torch.no_grad():
-        dst.copy_(src[indices_weights].expand(-1, -1, n_heads))
-        model.one_body_magmom_const_correction.copy_(
-            model_foundations.one_body_magmom_const_correction.detach()[
-                indices_weights
-            ].expand(-1, n_heads)
-        )
-
-
 def load_foundations_elements_magnetic(
     model: torch.nn.Module,
     model_foundations: torch.nn.Module,
@@ -671,7 +745,6 @@ def load_foundations_elements_magnetic(
     load_readout=False,
     use_shift=True,
     use_scale=True,
-    max_L=2,
 ):
     """
     Load the foundations of a model into a model for fine-tuning.
@@ -781,38 +854,30 @@ def load_foundations_elements_magnetic(
                 )
             )
     # Transferring products
-    for i in range(2):  # Assuming 2 products modules
-        max_range = max_L + 1 if i == 0 else 1
-        for j in range(max_range):  # Assuming 3 contractions in symmetric_contractions
-            model.products[i].symmetric_contractions.contractions[j].weights_max = (
-                torch.nn.Parameter(
-                    model_foundations.products[i]
-                    .symmetric_contractions.contractions[j]
-                    .weights_max[indices_weights, :, :]
-                    .clone()
-                )
+    for product, product_found in zip(model.products, model_foundations.products):
+        # every contraction both models have, whatever their max_L
+        for contraction, contraction_found in zip(
+            product.symmetric_contractions.contractions,
+            product_found.symmetric_contractions.contractions,
+        ):
+            contraction.weights_max = torch.nn.Parameter(
+                contraction_found.weights_max[indices_weights, :, :].clone()
             )
-
-            for k in range(2):  # Assuming 2 weights in each contraction
-                model.products[i].symmetric_contractions.contractions[j].weights[k] = (
-                    torch.nn.Parameter(
-                        model_foundations.products[i]
-                        .symmetric_contractions.contractions[j]
-                        .weights[k][indices_weights, :, :]
-                        .clone()
-                    )
+            for k, weight in enumerate(contraction_found.weights):
+                contraction.weights[k] = torch.nn.Parameter(
+                    weight[indices_weights, :, :].clone()
                 )
 
-        model.products[i].conv_tp.weight = torch.nn.Parameter(
-            model_foundations.products[i].conv_tp.weight.clone()
+        product.conv_tp.weight = torch.nn.Parameter(
+            product_found.conv_tp.weight.clone()
         )
         for j in range(4):  # Assuming 4 layers in conv_tp_weights,
             layer_name = f"layer{j}"
             if j == 0:
-                getattr(model.products[i].conv_tp_weights, layer_name).weight = (
+                getattr(product.conv_tp_weights, layer_name).weight = (
                     torch.nn.Parameter(
                         getattr(
-                            model_foundations.products[i].conv_tp_weights,
+                            product_found.conv_tp_weights,
                             layer_name,
                         )
                         .weight[:num_mag_radial, :]
@@ -820,28 +885,26 @@ def load_foundations_elements_magnetic(
                     )
                 )
             else:
-                getattr(model.products[i].conv_tp_weights, layer_name).weight = (
+                getattr(product.conv_tp_weights, layer_name).weight = (
                     torch.nn.Parameter(
                         getattr(
-                            model_foundations.products[i].conv_tp_weights,
+                            product_found.conv_tp_weights,
                             layer_name,
                         ).weight.clone()
                     )
                 )
-        model.products[i].linear_ori.weight = torch.nn.Parameter(
-            model_foundations.products[i].linear_ori.weight.clone()
+        product.linear_ori.weight = torch.nn.Parameter(
+            product_found.linear_ori.weight.clone()
         )
-        model.products[i].linear.weight = torch.nn.Parameter(
-            model_foundations.products[i].linear.weight.clone()
-        )
+        product.linear.weight = torch.nn.Parameter(product_found.linear.weight.clone())
 
     if load_readout:
+        repeats = _head_repeat_factor(model_foundations, model_heads)
         # Transferring readouts
-        model_readouts_zero_linear_weight = model.readouts[0].linear.weight.clone()
         model_readouts_zero_linear_weight = (
             model_foundations.readouts[0]
             .linear.weight.view(num_channels_foundation, -1)
-            .repeat(1, len(model_heads))
+            .repeat(1, repeats)
             .flatten()
             .clone()
         )
@@ -853,40 +916,43 @@ def load_foundations_elements_magnetic(
             model_foundations.readouts[1].linear_1.__dict__["irreps_out"].num_irreps
         )
         shape_output_1 = model.readouts[1].linear_1.__dict__["irreps_out"].num_irreps
-        model_readouts_one_linear_1_weight = model.readouts[1].linear_1.weight.clone()
         model_readouts_one_linear_1_weight = (
             model_foundations.readouts[1]
             .linear_1.weight.view(num_channels_foundation, -1)
-            .repeat(1, len(model_heads))
+            .repeat(1, repeats)
             .flatten()
             .clone()
         )
         model.readouts[1].linear_1.weight = torch.nn.Parameter(
             model_readouts_one_linear_1_weight
         )
-        model_readouts_one_linear_2_weight = model.readouts[1].linear_2.weight.clone()
         model_readouts_one_linear_2_weight = model_foundations.readouts[
             1
         ].linear_2.weight.view(shape_input_1, -1).repeat(
-            len(model_heads), len(model_heads)
+            repeats, repeats
         ).flatten().clone() / (
             ((shape_input_1) / (shape_output_1)) ** 0.5
         )
         model.readouts[1].linear_2.weight = torch.nn.Parameter(
             model_readouts_one_linear_2_weight
         )
-    _transfer_one_body_magmom(
-        model, model_foundations, indices_weights, len(model_heads)
-    )
-    if model_foundations.scale_shift is not None:
-        if use_scale:
-            model.scale_shift.scale = model_foundations.scale_shift.scale.repeat(
-                len(model_heads)
-            ).clone()
-        if use_shift:
-            model.scale_shift.shift = model_foundations.scale_shift.shift.repeat(
-                len(model_heads)
-            ).clone()
+    _copy_scale_shift(model, model_foundations, model_heads, use_scale, use_shift)
+    if hasattr(model, "onebody_magmombasis_coeffs") and hasattr(
+        model_foundations, "onebody_magmombasis_coeffs"
+    ):
+        # per element and head, like the readouts: reorder the elements and share
+        # a single-head foundation's values across the target heads
+        repeats = _head_repeat_factor(model_foundations, model_heads)
+        model.onebody_magmombasis_coeffs = torch.nn.Parameter(
+            model_foundations.onebody_magmombasis_coeffs[indices_weights]
+            .repeat(1, 1, repeats)
+            .clone()
+        )
+        model.one_body_magmom_const_correction = (
+            model_foundations.one_body_magmom_const_correction[indices_weights]
+            .repeat(1, repeats)
+            .clone()
+        )
     return model
 
 
@@ -912,7 +978,6 @@ def load_foundations_mdp(
     model: torch.nn.Module,
     model_foundations: torch.nn.Module,
     table: AtomicNumberTable,
-    max_L: int = 2,
 ):
     """
     Transfer weights from a pretrained AtomicDielectricMACE to a new one,
@@ -1040,26 +1105,17 @@ def load_foundations_mdp(
         if hasattr(product, "use_agnostic_product"):
             if product.use_agnostic_product:
                 indices_weights_prod = [0]
-        # MDP readouts use all irreps, so always transfer all contractions
-        max_range = max_L + 1
-        for j in range(max_range):
-            product.symmetric_contractions.contractions[j].weights_max = (
-                torch.nn.Parameter(
-                    model_foundations.products[i]
-                    .symmetric_contractions.contractions[j]
-                    .weights_max[indices_weights_prod, :, :]
-                    .clone()
-                )
+        # MDP readouts use all irreps, so transfer every contraction
+        for contraction, contraction_found in zip(
+            product.symmetric_contractions.contractions,
+            model_foundations.products[i].symmetric_contractions.contractions,
+        ):
+            contraction.weights_max = torch.nn.Parameter(
+                contraction_found.weights_max[indices_weights_prod, :, :].clone()
             )
-            target_weights = product.symmetric_contractions.contractions[j].weights
-            source_weights = (
-                model_foundations.products[i]
-                .symmetric_contractions.contractions[j]
-                .weights
-            )
-            for k, _ in enumerate(target_weights):
-                target_weights[k] = torch.nn.Parameter(
-                    source_weights[k][indices_weights_prod, :, :].clone()
+            for k, weight in enumerate(contraction_found.weights):
+                contraction.weights[k] = torch.nn.Parameter(
+                    weight[indices_weights_prod, :, :].clone()
                 )
         product.linear.weight = torch.nn.Parameter(
             model_foundations.products[i].linear.weight.clone()

@@ -9,6 +9,7 @@ import os
 from typing import Dict, Optional
 
 from .default_keys import DefaultKeys
+from .parameter_freezing import parse_freeze
 
 
 def build_default_arg_parser() -> argparse.ArgumentParser:
@@ -184,9 +185,9 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--apply_cutoff",
-        help="apply cutoff to the radial basis functions before MLP",
+        help="apply cutoff to the radial basis before MLP (default: as in --foundation_model, else False for the nonlinear and attention residual interactions and True otherwise)",
         type=str2bool,
-        default=True,
+        default=None,
     )
     parser.add_argument(
         "--use_last_readout_only",
@@ -501,16 +502,10 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--test_dir",
-        help="Path to directory with test files named as test_*.h5",
+        help="Directory of test sets: one folder of HDF5 shards per set, as "
+        "mace_prepare_data writes them, and/or single <name>_test.h5 files",
         type=str,
         default=None,
-        required=False,
-    )
-    parser.add_argument(
-        "--multi_processed_test",
-        help="Boolean value for whether the test data was multiprocessed",
-        type=str2bool,
-        default=False,
         required=False,
     )
     parser.add_argument(
@@ -580,13 +575,6 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         help="When replay pseudolabels are generated, always generate stress labels even if the original replay data lacked stress",
         type=str2bool,
         default=False,
-    )
-    parser.add_argument(
-        "--foundation_filter_elements",
-        help="Filter element during fine-tuning",
-        type=str2bool,
-        default=True,
-        required=False,
     )
     parser.add_argument(
         "--heads",
@@ -756,21 +744,27 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--elec_temp_key",
-        help="Key of electronic temperature in training xyz",
+        help="atoms.info key of the electronic temperature",
         type=str,
         default=DefaultKeys.ELEC_TEMP.value,
     )
     parser.add_argument(
         "--total_spin_key",
-        help="Key of total spin in training xyz",
+        help="atoms.info key of the total spin multiplicity",
         type=str,
         default=DefaultKeys.TOTAL_SPIN.value,
     )
     parser.add_argument(
         "--total_charge_key",
-        help="Key of total charge in training xyz",
+        help="atoms.info key of the total charge",
         type=str,
         default=DefaultKeys.TOTAL_CHARGE.value,
+    )
+    parser.add_argument(
+        "--external_field_key",
+        help="atoms.info key of the external electric field",
+        type=str,
+        default=DefaultKeys.EXTERNAL_FIELD.value,
     )
     parser.add_argument(
         "--embedding_specs",
@@ -792,6 +786,7 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "    per: graph\n"
             "    in_dim: 1\n"
             "    emb_dim: 32\n"
+            "    num_hidden_layers: 1  # optional, continuous only, default 1\n"
         ),
         default=None,
     )
@@ -967,20 +962,30 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lr_params_factors",
-        help="Learning rate factors to multiply on the original lr",
+        help="Learning rate factors to multiply on the original lr. Optional "
+        "submodules take '<name>_lr_factor', e.g. 'les_alpha_1o_readouts_lr_factor'",
         type=str,
         default='{"embedding_lr_factor": 1.0, "interactions_lr_factor": 1.0, "products_lr_factor": 1.0, "readouts_lr_factor": 1.0}',
     )
     parser.add_argument(
         "--freeze",
-        help="Freeze layers from 1 to N. Can be positive or negative, e.g. -1 means the last layer is frozen. 0 or None means all layers are active and is a default setting",
-        type=int,
+        help=(
+            "Legacy integer level (>=1: embedding, >=5: also interactions, "
+            ">=6: also products, >=7: also readouts; <=0: no additional freezing), "
+            "or comma-separated module names to freeze, e.g. "
+            "products,interactions.1,readouts. Existing frozen weights stay frozen."
+        ),
+        type=parse_freeze,
         default=None,
     )
     parser.add_argument(
         "--amsgrad",
-        help="use amsgrad variant of optimizer",
-        action="store_true",
+        help="Use the amsgrad variant of the optimizer (default: True)",
+        # `nargs="?"` keeps the bare flag of older scripts meaning True, while
+        # `--amsgrad False` or `amsgrad: false` in a YAML config can turn it off.
+        nargs="?",
+        const=True,
+        type=str2bool,
         default=True,
     )
     parser.add_argument(
@@ -1055,9 +1060,37 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--foundation_model_readout",
-        help="Use readout of foundation model for transfer learning",
-        action="store_false",
+        help=(
+            "Transfer the foundation model's readout weights. Pass the flag with "
+            "no value to turn the transfer off, or an explicit boolean."
+        ),
+        # `nargs="?"` rather than `store_false`, so the flag reads the same way
+        # from a YAML config as from the command line. configargparse turns a
+        # config entry into the flag plus its value, and a `store_false` switch
+        # ignores that value: `foundation_model_readout: true` then applied the
+        # bare switch and turned the transfer OFF. Accepting an optional value
+        # keeps the bare form working and makes the config say what it means.
+        nargs="?",
+        const=False,
+        type=str2bool,
         default=True,
+    )
+    parser.add_argument(
+        # Deprecated spelling of the flag above, kept because it has been the
+        # only way to reach this behaviour since April 2024. It never filtered
+        # elements: it was passed as `load_readout`, so both names have always
+        # meant "copy the foundation model's readout weights". Shares the dest,
+        # so old scripts keep working and get exactly what they got before.
+        "--foundation_filter_elements",
+        help=(
+            "Deprecated alias of --foundation_model_readout. Despite the name it "
+            "never filtered elements; it decides whether the foundation model's "
+            "readout weights are transferred."
+        ),
+        dest="foundation_model_readout",
+        type=str2bool,
+        default=True,
+        required=False,
     )
     parser.add_argument(
         "--finetune_dipoles_polarizabilities",
@@ -1114,6 +1147,12 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--only_cueq",
         help="Only use cuequivariance acceleration",
+        type=str2bool,
+        default=False,
+    )
+    parser.add_argument(
+        "--cueq_conv_fusion",
+        help="Enable cuEquivariance convolution fusion during training",
         type=str2bool,
         default=False,
     )
@@ -1208,7 +1247,7 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--use_magmom_one_body",
-        help="If true, use one body mangetic moment contribution in the model",
+        help="If true, use one body magnetic moment contribution in the model",
         type=str2bool,
         default=False,
     )
@@ -1294,6 +1333,18 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         type=str2bool,
         default=False,
     )
+    parser.add_argument(
+        "--data_aug_magmom_mode",
+        help="Which magnetic symmetries to augment. 'non-soc' draws from the full "
+        "O(3)_spin (random rotation AND global sign flip), valid when the energy is "
+        "invariant under rotating the moments independently of the lattice. 'soc' applies "
+        "ONLY the sign flip m -> -m: with spin-orbit coupling a free spin rotation is not "
+        "a symmetry, so augmenting with it would teach an invariance the model must not "
+        "have, while time reversal still holds at zero field.",
+        type=str,
+        default="non-soc",
+        choices=["soc", "non-soc"],
+    )
 
     return parser
 
@@ -1318,14 +1369,14 @@ def build_preprocess_arg_parser() -> argparse.ArgumentParser:
         )
     parser.add_argument(
         "--train_file",
-        help="Training set h5 file",
+        help="Training set xyz file, or a quoted glob matching several",
         type=str,
         default=None,
         required=True,
     )
     parser.add_argument(
         "--valid_file",
-        help="Training set xyz file",
+        help="Validation set xyz file, or a quoted glob matching several",
         type=str,
         default=None,
         required=False,
@@ -1345,7 +1396,7 @@ def build_preprocess_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--test_file",
-        help="Test set xyz file",
+        help="Test set xyz file, or a quoted glob matching several",
         type=str,
         default=None,
         required=False,
@@ -1412,6 +1463,30 @@ def build_preprocess_arg_parser() -> argparse.ArgumentParser:
         help="Key of atomic charges in training xyz",
         type=str,
         default=DefaultKeys.CHARGES.value,
+    )
+    parser.add_argument(
+        "--elec_temp_key",
+        help="atoms.info key of the electronic temperature",
+        type=str,
+        default=DefaultKeys.ELEC_TEMP.value,
+    )
+    parser.add_argument(
+        "--total_spin_key",
+        help="atoms.info key of the total spin multiplicity",
+        type=str,
+        default=DefaultKeys.TOTAL_SPIN.value,
+    )
+    parser.add_argument(
+        "--total_charge_key",
+        help="atoms.info key of the total charge",
+        type=str,
+        default=DefaultKeys.TOTAL_CHARGE.value,
+    )
+    parser.add_argument(
+        "--external_field_key",
+        help="atoms.info key of the external electric field",
+        type=str,
+        default=DefaultKeys.EXTERNAL_FIELD.value,
     )
     parser.add_argument(
         "--atomic_numbers",
