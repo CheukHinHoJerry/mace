@@ -229,6 +229,33 @@ def test_embedding_readout_is_broadcast_over_heads():
             assert torch.equal(p_new, p_old), name
 
 
+def test_embedding_readout_adds_selected_head_energy_in_forward():
+    """E(readout) - E(readout zeroed) = sum over atoms of the active head's readout."""
+    specs = {"x": {"type": "continuous", "per": "atom", "in_dim": 1, "emb_dim": 4}}
+    with default_dtype(torch.float64):
+        model = _build(
+            heads=["Default", "pt_head"], embedding_specs=specs, use_embedding_readout=True
+        )
+        _randomize_(model, seed=3)
+        for h in range(2):
+            batch = _batch(head=h, n_heads=2)
+            batch["x"] = torch.linspace(-1.0, 1.0, 6).unsqueeze(-1)
+            e = model(batch, training=False, compute_force=False)["energy"].detach()
+            feats = model.node_embedding(batch["node_attrs"]) + model.joint_embedding(
+                batch["batch"], {"x": batch["x"]}, 1
+            )
+            term = model.embedding_readout(feats, batch["node_heads"])[:, h].sum()
+            w = model.embedding_readout.linear.weight
+            saved = w.detach().clone()
+            with torch.no_grad():
+                w.zero_()
+            e0 = model(batch, training=False, compute_force=False)["energy"].detach()
+            with torch.no_grad():
+                w.copy_(saved)
+            assert abs(float(term)) > 1e-6
+            assert torch.allclose(e - e0, term.detach().reshape(1), atol=1e-10)
+
+
 def test_foundation_embedding_readout_is_not_dropped_silently():
     specs = {"x": {"type": "continuous", "per": "atom", "in_dim": 1, "emb_dim": 4}}
     with default_dtype(torch.float64):

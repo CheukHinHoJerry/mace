@@ -42,8 +42,8 @@ from mace.modules.utils import (
     safe_double,
     select_and_scatter_node_energy,
 )
+from mace.modules import wrapper_ops
 from mace.modules.wrapper_ops import (
-    CUET_AVAILABLE,
     CuEquivarianceConfig,
     OEQConfig,
     SymmetricContractionWrapper,
@@ -2715,7 +2715,7 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
         if not first_is_magnetic:
             kwargs["interaction_cls_first"] = inter_cls
         super().__init__(**kwargs)
-        self.use_reduced_cg = bool(self.use_reduced_cg and CUET_AVAILABLE)
+        self.use_reduced_cg = bool(self.use_reduced_cg and wrapper_ops.CUET_AVAILABLE)
 
         n = len(self.interactions)
         if isinstance(correlation, int):
@@ -2793,7 +2793,9 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
                     radial_MLP=getattr(i0, "radial_MLP", None),
                 )
             )
-            if cc == "SymmetricContraction":
+            if cc == "SymmetricContraction" and (
+                self.use_reduced_cg != wrapper_ops.CUET_AVAILABLE
+            ):
                 # the block's wrapper picks reduced CG whenever cuEq is importable; pin
                 # the basis to the model's own choice so a rebuild matches its weights
                 products[-1].symmetric_contractions = SymmetricContractionWrapper(
