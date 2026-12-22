@@ -43,8 +43,10 @@ from mace.modules.utils import (
     select_and_scatter_node_energy,
 )
 from mace.modules.wrapper_ops import (
+    CUET_AVAILABLE,
     CuEquivarianceConfig,
     OEQConfig,
+    SymmetricContractionWrapper,
     TransposeIrrepsLayoutWrapper,
 )
 from mace.tools.polar_conversion import (
@@ -2713,10 +2715,7 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
         if not first_is_magnetic:
             kwargs["interaction_cls_first"] = inter_cls
         super().__init__(**kwargs)
-        if hasattr(self, "joint_embedding"):
-            raise NotImplementedError(
-                "embedding_specs is not supported by MagneticNonSOCScaleShiftMACE"
-            )
+        self.use_reduced_cg = bool(self.use_reduced_cg and CUET_AVAILABLE)
 
         n = len(self.interactions)
         if isinstance(correlation, int):
@@ -2794,6 +2793,17 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
                     radial_MLP=getattr(i0, "radial_MLP", None),
                 )
             )
+            if cc == "SymmetricContraction":
+                # the block's wrapper picks reduced CG whenever cuEq is importable; pin
+                # the basis to the model's own choice so a rebuild matches its weights
+                products[-1].symmetric_contractions = SymmetricContractionWrapper(
+                    irreps_in=inter.target_irreps,
+                    irreps_out=target_irreps,
+                    correlation=correlation[i],
+                    num_elements=len(self.atomic_numbers),
+                    cueq_config=None,
+                    use_reduced_cg=self.use_reduced_cg,
+                )
         self.products = products
         # Atoms per chunk in the non-SOC contraction (runtime memory knob only; results
         # are identical). None keeps the contraction's own default.
@@ -2869,6 +2879,25 @@ class MagneticNonSOCScaleShiftMACE(MagneticScaleShiftMACE):
         e0 = scatter_sum(src=node_e0, index=data["batch"], dim=0, dim_size=num_graphs)
 
         node_feats = self.node_embedding(data["node_attrs"])
+        if hasattr(self, "joint_embedding"):  # as in the parent's forward
+            embedding_features: Dict[str, torch.Tensor] = {}
+            for name, _ in self.embedding_specs.items():
+                embedding_features[name] = data[name]
+            node_feats += self.joint_embedding(
+                data["batch"], embedding_features, num_graphs
+            )
+            if hasattr(self, "embedding_readout"):
+                embedding_node_energy, embedding_energy = (
+                    select_and_scatter_node_energy(
+                        self.embedding_readout(node_feats, node_heads),
+                        num_atoms_arange,
+                        node_heads,
+                        data["batch"],
+                        num_graphs,
+                    )
+                )
+                e0 += embedding_energy
+                node_e0 = node_e0 + embedding_node_energy
         vectors, lengths = get_edge_vectors_and_lengths(
             positions=data["positions"],
             edge_index=data["edge_index"],

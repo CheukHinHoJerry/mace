@@ -153,7 +153,6 @@ def test_every_head_reproduces_the_foundation(heads):
             foundation,
             AtomicNumberTable(_ZS),
             load_readout=True,
-            max_L=0,
             default_dtype=torch.float64,
         )
         e_ref, f_ref = _eval(foundation, _batch(head=0, n_heads=1))
@@ -169,7 +168,7 @@ def test_element_subset_is_refused():
         model = _build(atomic_numbers=[26])
         with pytest.raises(ValueError, match="foundation_model_elements"):
             load_foundations_elements(
-                model, foundation, AtomicNumberTable([26]), load_readout=True, max_L=0
+                model, foundation, AtomicNumberTable([26]), load_readout=True
             )
 
 
@@ -179,7 +178,7 @@ def test_architecture_mismatch_is_reported_not_skipped():
         model = _build(use_one_body=False)  # one-body tensors absent in the new model
         with pytest.raises(ValueError, match="onebody_magmombasis_coeffs"):
             load_foundations_elements(
-                model, foundation, AtomicNumberTable(_ZS), load_readout=True, max_L=0
+                model, foundation, AtomicNumberTable(_ZS), load_readout=True
             )
 
 
@@ -217,7 +216,7 @@ def test_embedding_readout_is_broadcast_over_heads():
             use_embedding_readout=True,
         )
         load_foundations_elements(
-            model, foundation, AtomicNumberTable(_ZS), load_readout=True, max_L=0
+            model, foundation, AtomicNumberTable(_ZS), load_readout=True
         )
         got = model.embedding_readout.linear.weight.detach().reshape(-1, 2)
         want = foundation.embedding_readout.linear.weight.detach()
@@ -237,7 +236,7 @@ def test_foundation_embedding_readout_is_not_dropped_silently():
         model = _build(embedding_specs=specs, use_embedding_readout=False)
         with pytest.raises(ValueError, match="embedding_readout"):
             load_foundations_elements(
-                model, foundation, AtomicNumberTable(_ZS), load_readout=True, max_L=0
+                model, foundation, AtomicNumberTable(_ZS), load_readout=True
             )
 
 
@@ -282,7 +281,7 @@ def test_soc_loader_transfers_the_one_body_term():
         _randomize_(foundation, seed=9)
         model = _build_soc(["Default", "pt_head"], [28], seed=4)
         load_foundations_elements(
-            model, foundation, AtomicNumberTable([28]), load_readout=True, max_L=0
+            model, foundation, AtomicNumberTable([28]), load_readout=True
         )
         src = foundation.onebody_magmombasis_coeffs.detach()[1]  # Ni row, (basis, 1)
         got = model.onebody_magmombasis_coeffs.detach()[0]  # (basis, 2)
